@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+import httpx
+
 from forge_runner import artifact, config
 from forge_runner.errors import classify
 from forge_runner.job import Job
@@ -55,10 +57,13 @@ def run_job(job: Job, client, engine, work_root: Path, worker_id: str, *,
     log_path = workdir / "engine.log"
     try:
         proc = engine.start(config_path, workdir, f"forge-{job.job_id}", log_path)
-    except Exception as exc:  # docker missing or not running, image not pullable
-        message = f"forge-runner could not start the training engine: {exc}"
+    except Exception as exc:  # e.g. FileNotFoundError: docker not on PATH
+        # Nothing reaches engine.log in this case, so errors.classify's
+        # engine_not_started rule can't fire; report it directly.
+        message = f"The training engine could not be started on this worker: {exc}"
+        logger.error("Job %s: %s", job.job_id, message)
         client.report_failure(job.job_id, worker_id, error=message,
-                              code="engine_start_failed", retryable=True)
+                              code="engine_not_started", retryable=True)
         return RunResult("failed", message)
     tail = TrainerLogTail(workdir / "out" / "trainer_log.jsonl")
     logger.info("Job %s: engine started, log at %s", job.job_id, log_path)
@@ -103,12 +108,22 @@ def run_job(job: Job, client, engine, work_root: Path, worker_id: str, *,
         client.upload_adapter(job.job_id, worker_id, zip_path,
                               engine=engine.name, engine_version=engine.version,
                               engine_image=engine.image, metrics=artifact.read_metrics(out_dir))
-    except Exception as exc:
-        # A job cancelled after training finished answers 409; the failure
-        # report then only releases the assignment. Anything else requeues.
-        message = f"forge-runner could not upload the trained adapter: {exc}"
-        client.report_failure(job.job_id, worker_id, error=message,
-                              code="adapter_upload_failed", retryable=True)
-        return RunResult("failed", message)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 409:
+            # Cancelled between the last progress report and the upload.
+            logger.info("Job %s was cancelled before its adapter was uploaded; kept at %s",
+                        job.job_id, zip_path)
+            return RunResult("cancelled", str(zip_path))
+        return _upload_failed(client, job, worker_id, zip_path, exc)
+    except httpx.HTTPError as exc:  # network: timeout, connection reset
+        return _upload_failed(client, job, worker_id, zip_path, exc)
     logger.info("Job %s: adapter uploaded", job.job_id)
     return RunResult("succeeded", str(zip_path))
+
+
+def _upload_failed(client, job: Job, worker_id: str, zip_path: Path, exc: Exception) -> RunResult:
+    message = f"Training finished but the adapter upload failed: {exc}"
+    logger.error("Job %s: %s (adapter kept at %s)", job.job_id, message, zip_path)
+    client.report_failure(job.job_id, worker_id, error=message,
+                          code="adapter_upload_failed", retryable=True)
+    return RunResult("failed", message)
