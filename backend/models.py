@@ -510,6 +510,11 @@ class ModelCatalog(Base):
     source_ref       = Column(String, nullable=True)    # HF repo id / ollama library path
     source_revision  = Column(String, nullable=True)    # HF commit/tag; NULL for ollama
     homepage_url     = Column(String, nullable=True)    # model-card link for the dashboard
+    # LLaMA-Factory chat template the base was trained with (e.g. 'qwen').
+    # Set = the entry is finetunable. The API refuses a job on a base without
+    # one, and forge-runner reads it from the poll payload. A wrong template
+    # trains fine and serves garbage, so it is curated, never guessed.
+    chat_template    = Column(String, nullable=True)
     org_id           = Column(String, ForeignKey("organizations.id"), nullable=True)  # NULL = public
     # active | requested | deprecated | unverified. `unverified` = adopted
     # from a worker's quarantined hash: selectable and schedulable like
@@ -748,9 +753,10 @@ class FinetuneJob(Base):
     (finetune_contract.VALID_TRANSITIONS).
 
     The base model is *pinned at creation*: the catalogue id plus the
-    source ref and revision it resolved to at that moment. vLLM never
-    checks an adapter's base, so the job — not the catalogue's
-    current state — is the record of what the adapter must be served on.
+    source ref, revision and chat template it resolved to at that moment.
+    vLLM never checks an adapter's base, so the job — not the catalogue's
+    current state — is the record of what the adapter must be served on, and
+    the template a queued job trains with cannot change under it.
     """
     __tablename__ = "finetune_jobs"
 
@@ -767,6 +773,7 @@ class FinetuneJob(Base):
     base_model_id        = Column(String, nullable=False)  # ModelCatalog.id (source_type='huggingface')
     base_source_ref      = Column(String, nullable=False)  # e.g. Qwen/Qwen2.5-0.5B-Instruct
     base_source_revision = Column(String, nullable=True)   # HF revision as catalogued (should be a commit sha)
+    chat_template        = Column(String, nullable=True)   # the base's template, pinned like the base
 
     training_file_id     = Column(String, nullable=False)  # File.id, purpose="fine-tune"
     validation_file_id   = Column(String, nullable=True)

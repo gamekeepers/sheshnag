@@ -15,8 +15,8 @@ from sqlalchemy.orm import Session
 
 from auth import get_human_context
 from database import get_db
-from finetune_contract import CHAT_TEMPLATES, ENGINE, ENGINE_VERSION, TERMINAL_STATUSES
-from finetune_picker import get_base_model_entry
+from finetune_contract import ENGINE, ENGINE_VERSION, TERMINAL_STATUSES
+from finetune_picker import get_base_model_entry, trainable_base_entries
 from models import (
     FinetuneArtifact, FinetuneEvent, FinetuneJob, File as FileModel,
     Organization, OrganizationMembership,
@@ -180,7 +180,7 @@ def create_fine_tuning_job(
 ):
     user, api_key = ctx
 
-    entry = get_base_model_entry(db, req.model)
+    entry = get_base_model_entry(db, req.model, user)
     if not entry:
         raise HTTPException(
             status_code=400,
@@ -196,12 +196,15 @@ def create_fine_tuning_job(
                    f"'{entry.source_revision}', not a commit SHA, so it cannot be "
                    "finetuned yet. A platform admin must pin source_revision in the catalogue.",
         )
-    if (entry.source_ref or entry.runtime_model_id) not in CHAT_TEMPLATES:
+    if not entry.chat_template:
+        # Without a curated chat template forge-runner refuses the job, but
+        # only after it has queued and been claimed. Refuse it here instead.
+        trainable = sorted(e.id for e in trainable_base_entries(db, user))
         raise HTTPException(
             status_code=400,
-            detail=f"model: '{entry.id}' has no chat template configured for training, "
-                   "so no runner can train it. Trainable base models: "
-                   f"{', '.join(sorted(CHAT_TEMPLATES))}.",
+            detail=f"model: catalogue entry '{entry.id}' has no chat template configured, "
+                   "so it cannot be finetuned yet. Finetunable bases: "
+                   f"{', '.join(trainable) or 'none'}.",
         )
     _check_dataset_file(db, user, req.training_file, "training_file")
     if req.validation_file:
@@ -217,6 +220,7 @@ def create_fine_tuning_job(
         base_model_id=entry.id,
         base_source_ref=entry.source_ref or entry.runtime_model_id,
         base_source_revision=entry.source_revision,
+        chat_template=entry.chat_template,
         training_file_id=req.training_file,
         validation_file_id=req.validation_file,
         method=req.method.type,

@@ -17,24 +17,69 @@ is fp32 logits over Qwen's 152k vocabulary, which does not grow with
 parameter count, so 3.2x overestimates for larger bases; that errs on
 the side of not scheduling a job that would OOM.
 """
-from models import ModelCatalog
+from sqlalchemy import or_
+
+from models import ModelCatalog, OrganizationMembership
 
 _TRAINING_VRAM_MULTIPLIER = 3.2
 
 
-def get_base_model_entry(db, base_model_id: str):
+def visible_catalogue(db, user):
+    """The visibility rule /v1/models applies, as a filter on ModelCatalog:
+    public entries (org_id NULL) and the entries of orgs the user belongs to.
+
+    None means every entry is in scope — a superadmin, or an internal caller
+    with no user to scope to, such as the worker poll path.
+    """
+    if user is None or user.platform_role == "superadmin":
+        return None
+    member_org_ids = [m.org_id for m in db.query(OrganizationMembership.org_id).filter(
+        OrganizationMembership.user_id == user.id,
+    )]
+    return or_(ModelCatalog.org_id.is_(None), ModelCatalog.org_id.in_(member_org_ids))
+
+
+def get_base_model_entry(db, base_model_id: str, user=None):
     """Resolve a finetune job's base model id to an active, enabled,
     HF-sourced catalogue entry. Only source_type='huggingface' entries are
     finetune-eligible — Ollama-library entries are pre-quantized serving
-    artifacts, not raw weights a training loop can load."""
+    artifacts, not raw weights a training loop can load.
+
+    An entry `user` cannot see resolves to None, the same answer as an id that
+    names nothing: a caller holding another org's private id learns neither
+    that it exists nor the source and revision it pins.
+    """
     if not base_model_id:
         return None
-    return db.query(ModelCatalog).filter(
+    query = db.query(ModelCatalog).filter(
         ModelCatalog.id == base_model_id,
         ModelCatalog.source_type == "huggingface",
         ModelCatalog.enabled.is_(True),
         ModelCatalog.status == "active",
-    ).first()
+    )
+    scope = visible_catalogue(db, user)
+    if scope is not None:
+        query = query.filter(scope)
+    return query.first()
+
+
+def trainable_base_entries(db, user=None):
+    """Finetune-eligible entries that also have a chat template, i.e. the
+    bases forge-runner can actually train. Used to name them in errors.
+
+    Scoped to what `user` may see by the same rule as get_base_model_entry,
+    so a refusal names only bases the caller could have named themselves.
+    """
+    query = db.query(ModelCatalog).filter(
+        ModelCatalog.source_type == "huggingface",
+        ModelCatalog.enabled.is_(True),
+        ModelCatalog.status == "active",
+        ModelCatalog.chat_template.isnot(None),
+    )
+    scope = visible_catalogue(db, user)
+    if scope is not None:
+        query = query.filter(scope)
+    return query.all()
 
 
 def is_base_model_supported(db, base_model_id: str) -> bool:
@@ -56,8 +101,8 @@ class FinetunePicker:
     """
     Matches a polling worker to the best available finetune job.
 
-    Filter: worker must fit the job's training VRAM requirement (when
-    known). Rank: oldest compatible job (FIFO) — no "already loaded"
+    Filter: worker's free VRAM must fit the job's training VRAM
+    requirement (when known). Rank: oldest compatible job (FIFO) — no "already loaded"
     preference, unlike ProviderPicker.
     """
 
@@ -65,9 +110,12 @@ class FinetunePicker:
         if not worker or not available_jobs:
             return None
 
-        # None until the first heartbeat, 0.0 when the worker could not
-        # measure it (heartbeats default the field) — both mean unknown.
-        vram = worker.vram_total_gb or None
+        # Free VRAM, not total: on a shared card the total says nothing
+        # about room for training. forge-runner heartbeats report free memory
+        # here; its --min-free-vram-gb check is a second guard, not the only one.
+        # None where no heartbeat has reported free memory, which fits any job;
+        # 0.0 is a measurement, and a card with nothing free fits nothing.
+        vram = worker.vram_available_gb
 
         for job in available_jobs:
             required = training_vram_required(db, job.base_model_id)

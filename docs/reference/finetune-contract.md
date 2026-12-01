@@ -78,6 +78,13 @@ match is necessary but not sufficient. **The job's pinned revision is the
 identity serving must load.** The catalogue stores it as a commit SHA,
 and the API refuses to finetune a base whose revision is not a SHA.
 
+**A base is trainable only if its catalogue entry has a `chat_template`**
+(LLaMA-Factory's name for the template the base was trained with, e.g.
+`qwen`). A wrong template trains without error and serves garbage, so it is
+curated, never guessed. The API refuses a job on a base without one (400,
+naming the bases that are trainable), and the runner trains with the value
+from the poll payload, so there is one list.
+
 ## Tables
 
 All three are new tables; `batches` gets no new columns. `create_all()` gives
@@ -176,13 +183,18 @@ process from the batch daemon. It registers and heartbeats like any worker
 supervises a run.
 
 1. `POST /workers/finetune-poll`: claims the oldest `queued` job of the
-   worker's org that fits the worker's VRAM, moves it to `running`, and
-   returns the hyperparameters, the pinned base, its `chat_template`,
-   `dataset_path`, `engine` and `engine_image`. A runner polls only between
-   jobs, so a poll from a worker that still holds a `running` job settles
-   that job first (see below).
+   worker's org whose training VRAM fits the worker's **free** VRAM (from its
+   last heartbeat, where a worker that has reported none fits nothing and one
+   that has reported nothing yet fits anything), moves it to `running`, and
+   returns the hyperparameters,
+   the pinned base, its `chat_template`, `dataset_path`, `engine` and
+   `engine_image`. The runner runs the `engine_image` it is sent, so the
+   backend's pin is the one used. A runner polls only between jobs, so a poll
+   from a worker that still holds a `running` job settles that job first (see
+   below).
 2. `GET <dataset_path>`: workers may read files belonging to a job assigned to
-   their org.
+   their org. A file shared by several jobs (a hyperparameter rerun) is
+   readable by every org that has one of those jobs assigned.
 3. `POST /workers/finetune-progress`: send one per trainer log step
    (`current_step`, `total_steps`, `current_epoch`, `loss`, `learning_rate`,
    `eval_loss`). The response's `stop: true` means the job was cancelled, so
@@ -194,7 +206,11 @@ supervises a run.
    `code`, and `retryable`. A retryable failure requeues the job, which
    restarts from step 0, and the event log says so. It fails for good after 3
    attempts. A non-retryable failure (bad config, nothing to train on, base
-   unavailable) fails at once.
+   unavailable) fails at once. The runner reports failures outside the
+   engine too: `engine_not_started` (e.g. no docker), `adapter_upload_failed`,
+   and `runner_error` for anything unexpected, so one bad job never takes the
+   runner down. A 409 on upload means the job was cancelled after training;
+   the runner keeps the adapter on disk and reports nothing.
 
 **Training is never restarted silently.** The worker sweep that requeues
 batches leaves finetune jobs alone. If a running job's runner stops
@@ -229,17 +245,23 @@ and heartbeats again at once, so its next poll settles the job it held:
 
 - The backend needs outbound HF hub access for exact token counts. Without
   it, stats are estimates. Set `HF_TOKEN` for rate limits.
-- `finetune_picker` checks a worker's **total** VRAM. On a shared card with
-  little free memory, a job that fits by total VRAM can still OOM; the
-  runner's `--min-free-vram-gb` is the guard against that.
+- Free VRAM is as fresh as the last heartbeat (30 s). The runner's
+  `--min-free-vram-gb` check just before it polls is the second guard.
+- Any provider's runner may claim any org's job (#193). Tighten by filtering
+  the claim on `finetune_jobs.org_id` before users outside the team get access.
 
 ## Fixed rules
 
 - Catalogue HF entries must be pinned to commit SHAs. The API refuses to
   finetune any base whose `source_revision` is not a 40-hex SHA.
-- A base is trainable only with a chat template in
-  `finetune_contract.CHAT_TEMPLATES`. A wrong template trains without error
-  and serves garbage, so the API refuses any other base, and the runner
-  takes the template from the poll payload.
+- A base must be one the caller can see: a public catalogue entry, or one
+  belonging to an organization they are a member of. A private entry answers
+  as an id that names nothing, so holding one reveals neither its existence
+  nor the source and revision it pins.
+- A base is trainable only with a `chat_template` on its catalogue entry. It
+  must be the template the base was trained with: a wrong one trains without
+  error and serves garbage, so the API refuses a base without it, and the
+  runner takes the template from the poll payload. The template is pinned on
+  the job with the base, so editing the entry leaves a queued job alone.
 - Training VRAM is estimated as 3.2× the catalogue's inference `vram_gb`,
   measured for bf16 LoRA at the contract defaults.

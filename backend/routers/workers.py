@@ -4,7 +4,7 @@ from database import get_db
 from models import (
     Batch, BatchAssignment, File as FileModel, Worker,
     WorkerGpu, WorkerRuntime, RuntimeModel, unix_now,
-    FinetuneJob, FinetuneJobAssignment, FinetuneArtifact,
+    FinetuneJob, FinetuneJobAssignment, FinetuneArtifact, ModelCatalog,
 )
 from schemas import (
     ModelDownloadReport, ProgressReport,
@@ -20,7 +20,7 @@ from scheduler import (
 from reconciliation import AVAILABLE, MISSING, apply_inventory, classify
 from finetune_picker import finetune_picker
 from finetune_contract import (
-    ALL_LINEAR, CHAT_TEMPLATES, ENGINE, ENGINE_IMAGE, adapter_unservable_reasons,
+    ALL_LINEAR, ENGINE, ENGINE_IMAGE, adapter_unservable_reasons,
 )
 from services.finetune_events import InvalidTransition, emit_event, transition
 from sweeper import (
@@ -740,6 +740,15 @@ def poll_finetune_job(
     db.refresh(job)
 
     target_modules = job.target_modules
+    # The job carries the template it was created with. Where it is absent the
+    # job predates the column: the catalogue entry answers for it, and the
+    # answer is written onto the job, so the job is pinned from here on.
+    chat_template = job.chat_template
+    if chat_template is None:
+        entry = db.query(ModelCatalog).filter(ModelCatalog.id == job.base_model_id).first()
+        chat_template = entry.chat_template if entry else None
+        job.chat_template = chat_template
+        db.commit()
     return {
         "job": {
             "job_id":                    job.id,
@@ -750,7 +759,7 @@ def poll_finetune_job(
             "base_model_id":             job.base_model_id,
             "source_ref":                job.base_source_ref,
             "source_revision":           job.base_source_revision,
-            "chat_template":             CHAT_TEMPLATES.get(job.base_source_ref),
+            "chat_template":             chat_template,
             "lora_rank":                 job.lora_rank,
             "lora_alpha":                job.lora_alpha,
             "lora_dropout":              job.lora_dropout,

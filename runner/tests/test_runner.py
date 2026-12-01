@@ -6,6 +6,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -53,10 +54,17 @@ def test_config_with_validation_and_module_list(tmp_path):
     assert info["validation"]["file_name"] == "validation.jsonl"
 
 
-def test_config_refuses_a_job_without_a_chat_template(tmp_path):
+def test_config_refuses_base_without_template(tmp_path):
     with pytest.raises(config.UnsupportedJob, match="no chat template"):
         config.build(_job(source_ref="someone/unknown-7b", chat_template=None),
                      tmp_path, has_validation=False)
+
+
+def test_config_takes_template_from_the_payload(tmp_path):
+    """The catalogue's template, not a list in the runner, decides."""
+    cfg, _ = config.build(_job(source_ref="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+                               chat_template="zephyr"), tmp_path, has_validation=False)
+    assert cfg["template"] == "zephyr"
 
 
 def test_config_written_as_yaml(tmp_path):
@@ -204,7 +212,21 @@ def test_unsupported_base_fails_before_starting_engine(tmp_path, dataset, monkey
     assert client.failures[0]["retryable"] is False
 
 
-# ─── One job's error never leaves training on the GPU ──────
+# ─── One bad job costs one job, not the runner ─────────────
+
+def _http_error(status: int) -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", "http://backend/workers/finetune-upload-adapter")
+    return httpx.HTTPStatusError("boom", request=req, response=httpx.Response(status, request=req))
+
+
+class UploadFailsClient(FakeClient):
+    def __init__(self, dataset, exc):
+        super().__init__(dataset)
+        self.exc = exc
+
+    def upload_adapter(self, job_id, worker_id, zip_path, **meta):
+        raise self.exc
+
 
 class RecordingEngine:
     """Wraps an engine and keeps the process it started."""
@@ -219,29 +241,33 @@ class RecordingEngine:
 
 
 def test_engine_that_cannot_start_is_reported(tmp_path, dataset):
-    class NoDocker:
-        def start(self, *a, **k):
-            raise FileNotFoundError("docker")
+    """No docker on PATH: nothing reaches engine.log, so report it directly."""
+    missing = CommandEngine(["definitely-not-a-real-binary-xyz", "{config}"])
     client = FakeClient(dataset)
-    result = run_job(_job(), client, NoDocker(), tmp_path / "jobs", "worker-1")
+    result = run_job(_job(), client, missing, tmp_path / "jobs", "worker-1")
     assert result.status == "failed"
-    assert client.failures[0]["code"] == "engine_start_failed"
+    assert client.failures[0]["code"] == "engine_not_started"
     assert client.failures[0]["retryable"] is True
 
 
-def test_failed_upload_is_reported(tmp_path, dataset, engine, monkeypatch):
-    """A job cancelled after training finished answers the upload with 409."""
+def test_upload_409_means_cancelled_and_keeps_the_adapter(tmp_path, dataset, engine, monkeypatch):
     monkeypatch.setenv("FAKE_ENGINE_MODE", "ok")
+    client = UploadFailsClient(dataset, _http_error(409))
+    result = run_job(_job(), client, engine, tmp_path / "jobs", "worker-1", poll_interval=0.05)
+    assert result.status == "cancelled"
+    assert not client.failures
+    assert Path(result.detail).is_file()
 
-    class RefusingClient(FakeClient):
-        def upload_adapter(self, *a, **k):
-            raise RuntimeError("409 Conflict: Job is cancelled, not running")
 
-    client = RefusingClient(dataset)
+@pytest.mark.parametrize("exc", [_http_error(500), httpx.ConnectError("connection refused")])
+def test_upload_error_is_reported_retryable(tmp_path, dataset, engine, monkeypatch, exc):
+    monkeypatch.setenv("FAKE_ENGINE_MODE", "ok")
+    client = UploadFailsClient(dataset, exc)
     result = run_job(_job(), client, engine, tmp_path / "jobs", "worker-1", poll_interval=0.05)
     assert result.status == "failed"
     assert client.failures[0]["code"] == "adapter_upload_failed"
-    assert "409" in client.failures[0]["error"]
+    assert client.failures[0]["retryable"] is True
+    assert (tmp_path / "jobs" / "ftjob-test" / "ftjob-test_adapter.zip").is_file()
 
 
 @pytest.mark.parametrize("raised", [RuntimeError("backend exploded"), KeyboardInterrupt()])
@@ -257,6 +283,20 @@ def test_engine_is_stopped_when_the_run_is_cut_short(tmp_path, dataset, engine, 
         run_job(_job(), ExplodingClient(dataset), recording, tmp_path / "jobs", "worker-1",
                 poll_interval=0.05)
     assert recording.proc.poll() is not None, "the engine must not outlive the run"
+
+
+def test_run_claimed_survives_a_crashing_job(tmp_path, dataset, monkeypatch):
+    from forge_runner import main
+
+    def explode(*a, **k):
+        raise RuntimeError("supervisor bug")
+    monkeypatch.setattr(main, "run_job", explode)
+    client = FakeClient(dataset)
+    payload = {"job_id": "ftjob-x", "source_ref": "Qwen/Qwen2.5-0.5B-Instruct",
+               "dataset_path": "/v1/files/f/content"}
+    assert main.run_claimed(payload, client, lambda job: None, tmp_path, "worker-1") is None
+    assert client.failures == [{"error": "forge-runner error: supervisor bug",
+                                "code": "runner_error", "retryable": True}]
 
 
 # ─── serve(): the runner outlives a job's error ────────────
@@ -317,7 +357,7 @@ def test_serve_reports_a_job_that_raises_and_keeps_polling(tmp_path, monkeypatch
     assert ran == ["ftjob-1", "ftjob-2"]
     assert client.failures == [("ftjob-1", {
         "retryable": True, "code": "runner_error",
-        "error": "forge-runner hit an internal error: upload exploded"})]
+        "error": "forge-runner error: upload exploded"})]
     assert client.closed
 
 
@@ -330,6 +370,17 @@ def test_serve_reports_the_job_it_was_running_when_stopped(tmp_path, monkeypatch
     assert _serve(monkeypatch, tmp_path, client, run_job) == 0
     assert client.failures[0][0] == "ftjob-1"
     assert client.failures[0][1]["code"] == "runner_stopped"
+
+
+# ─── The backend's engine pin is the one used ──────────────
+
+def test_engine_image_comes_from_the_payload(tmp_path):
+    from forge_runner import main
+    args = main.argparse.Namespace(engine_cmd=None, image=main.ENGINE_IMAGE, hf_cache=str(tmp_path))
+    pinned = "hiyouga/llamafactory@sha256:" + "0" * 64
+    assert main._engine(args, _job(engine_image=pinned)).image == pinned
+    assert main._engine(args, _job()).image == main.ENGINE_IMAGE     # payload without one
+    assert main._engine(args).image == main.ENGINE_IMAGE             # run-local
 
 
 # ─── Leftover containers ───────────────────────────────────

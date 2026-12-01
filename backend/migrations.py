@@ -157,6 +157,13 @@ MIGRATIONS = [
                "batches", "resume_hold_until", Integer()),
     _Migration("batches.resume_reported_at",
                "batches", "resume_reported_at", Integer()),
+    # Finetunable bases: the chat template forge-runner trains with.
+    _Migration("model_catalog.chat_template",
+               "model_catalog", "chat_template", String()),
+    # The template a job trains with, pinned at creation. NULL on rows written
+    # before this column, which read the catalogue entry at poll instead.
+    _Migration("finetune_jobs.chat_template",
+               "finetune_jobs", "chat_template", String()),
 ]
 
 

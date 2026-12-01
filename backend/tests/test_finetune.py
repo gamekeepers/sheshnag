@@ -304,23 +304,6 @@ def test_create_rejects_ollama_base_model(auth_client, good_file):
     assert "not a finetune-eligible" in res.json()["detail"]
 
 
-def test_create_rejects_a_base_no_runner_can_train(auth_client, good_file, db_session):
-    """A base with no chat template would queue, be claimed, and only then fail."""
-    from models import ModelCatalog
-    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
-    source_ref = entry.source_ref
-    entry.source_ref = "someone/untemplated-7b"
-    db_session.commit()
-    try:
-        res = _create(auth_client, good_file)
-        assert res.status_code == 400
-        detail = res.json()["detail"]
-        assert "no chat template" in detail and "Qwen/Qwen2.5-0.5B-Instruct" in detail
-    finally:
-        entry.source_ref = source_ref
-        db_session.commit()
-
-
 def test_create_rejects_unpinned_base_model(auth_client, good_file, db_session):
     """A base on a branch ("main") could move under a trained adapter."""
     from models import ModelCatalog
@@ -335,6 +318,27 @@ def test_create_rejects_unpinned_base_model(auth_client, good_file, db_session):
         assert "not a commit SHA" in res.json()["detail"]
     finally:
         entry.source_revision = pinned
+        db_session.commit()
+
+
+def test_create_rejects_base_without_chat_template(auth_client, good_file, db_session):
+    """forge-runner can only train bases with a curated chat template; a job
+    on any other base must be refused here, not after queueing and a claim."""
+    from models import ModelCatalog
+    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
+    template = entry.chat_template
+    assert template == "qwen"
+    entry.chat_template = None
+    db_session.commit()
+    try:
+        res = _create(auth_client, good_file)
+        assert res.status_code == 400
+        detail = res.json()["detail"]
+        assert "no chat template" in detail
+        assert "tinyllama-1-1b-chat-hf" in detail       # names what *is* trainable
+        assert BASE not in detail.split("Finetunable bases:")[1]
+    finally:
+        entry.chat_template = template
         db_session.commit()
 
 
@@ -462,7 +466,8 @@ def worker_client(_engine, _test_user):
     raw = f"gk-{uuid.uuid4().hex}"
     db.add(ApiKey(key_type="worker", org_id=org_id, created_by_user_id=_test_user.id,
                   name="w", key_prefix=raw[:8], key_hash=hash_api_key(raw)))
-    worker = Worker(org_id=org_id, hostname="ft-worker", status="online", vram_total_gb=48)
+    worker = Worker(org_id=org_id, hostname="ft-worker", status="online",
+                    vram_total_gb=48, vram_available_gb=48)
     db.add(worker)
     # Isolate from jobs other tests left queued.
     db.query(FinetuneJob).filter(FinetuneJob.status == "queued").update({"status": "cancelled"})
@@ -644,17 +649,23 @@ def test_lost_runner_fails_job_instead_of_requeueing(_engine, auth_client, worke
     assert done["error"]["code"] == "runner_lost"
     assert "Resubmit" in done["error"]["message"]
     assert "ft-worker" not in done["error"]["message"]   # never the provider's hostname
+    assert "ft-worker" not in json.dumps(
+        auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}/events?limit=100").json())
 
 
-@pytest.mark.parametrize("vram_total, claims", [
-    (4.0, False),    # 4 GB laptop card: 1.5 GB x 3.2 = 4.8 GB needed
+@pytest.mark.parametrize("vram_free, claims", [
+    (4.0, False),    # 48 GB card with 4 GB free: 1.5 GB x 3.2 = 4.8 GB needed
     (48.0, True),
-    (0.0, True),     # worker could not measure VRAM: unknown, not "zero"
+    (0.0, False),    # a card with nothing free fits nothing
+    (None, True),    # no heartbeat has reported free memory yet
 ])
-def test_picker_vram_fit(_engine, auth_client, worker_client, good_file, vram_total, claims):
+def test_picker_vram_fit(_engine, auth_client, worker_client, good_file, vram_free, claims):
+    """Fit is against free VRAM: the card's total says nothing about room
+    for training on a shared GPU."""
     from models import Worker
     db = sessionmaker(bind=_engine)()
-    db.query(Worker).filter(Worker.id == worker_client.worker_id).update({"vram_total_gb": vram_total})
+    db.query(Worker).filter(Worker.id == worker_client.worker_id).update(
+        {"vram_total_gb": 48.0, "vram_available_gb": vram_free})
     db.commit()
     db.close()
     _create(auth_client, good_file)
@@ -738,3 +749,168 @@ def test_poll_drops_the_assignment_of_a_job_cancelled_while_running(
     db.close()
     assert left == 0
     assert auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}").json()["status"] == "cancelled"
+@contextlib.contextmanager
+def _worker_in_new_org(engine, member=None):
+    """A worker client registered in a brand-new org (its own user and key).
+
+    `member` joins that user to the new org as well, so they can submit jobs
+    under it — which is how one dataset comes to be used by jobs in two orgs.
+    """
+    from main import app
+    from auth import hash_api_key
+    from database import get_db
+    from fastapi.testclient import TestClient
+    from tests.conftest import _make_override
+
+    user = _fresh_user(engine)
+    org_id = _own_org_id(engine, user)
+    raw = f"gk-{uuid.uuid4().hex}"
+    db = sessionmaker(bind=engine, expire_on_commit=False)()
+    db.add(ApiKey(key_type="worker", org_id=org_id, created_by_user_id=user.id,
+                  name="w2", key_prefix=raw[:8], key_hash=hash_api_key(raw)))
+    worker = Worker(org_id=org_id, hostname="other-worker", status="online",
+                    vram_total_gb=48, vram_available_gb=48)
+    db.add(worker)
+    if member is not None:
+        db.add(OrganizationMembership(org_id=org_id, user_id=member.id, role="admin"))
+    db.commit()
+    db.close()
+    app.dependency_overrides[get_db] = _make_override(engine)
+    with TestClient(app) as client:
+        client.headers["Authorization"] = f"Bearer {raw}"
+        client.worker_id = worker.id
+        client.org_id = org_id
+        yield client
+
+
+def test_shared_training_file_readable_by_each_assigned_worker(_engine, _test_user, auth_client,
+                                                               worker_client, good_file):
+    """One dataset, two jobs the owner submitted under two of their orgs: the
+    worker holding either job reads it, and an unrelated org's worker cannot.
+    Every assignment counts, so neither worker depends on being found first."""
+    first = _claim(auth_client, worker_client, good_file)
+
+    with _worker_in_new_org(_engine, member=_test_user) as second:
+        created = _create(auth_client, good_file, organization_id=second.org_id, seed=7)
+        assert created.status_code == 200, created.text
+        claimed = second.post("/workers/finetune-poll",
+                              json={"worker_id": second.worker_id}).json()["job"]
+        assert claimed["job_id"] == created.json()["id"]
+        assert claimed["dataset_path"] == first["dataset_path"]
+
+        assert second.get(claimed["dataset_path"]).status_code == 200
+        assert worker_client.get(first["dataset_path"]).status_code == 200
+
+    with _worker_in_new_org(_engine) as stranger:
+        assert stranger.get(first["dataset_path"]).status_code == 403
+
+
+def test_queued_job_trains_with_the_template_it_was_created_with(
+        auth_client, worker_client, good_file, db_session):
+    """The template is pinned with the base, so editing the catalogue entry
+    cannot reconfigure a job that has already queued."""
+    from models import ModelCatalog
+    _create(auth_client, good_file)
+    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
+    pinned = entry.chat_template
+    entry.chat_template = "llama3"
+    db_session.commit()
+    try:
+        job = worker_client.post("/workers/finetune-poll",
+                                 json={"worker_id": worker_client.worker_id}).json()["job"]
+        assert job["chat_template"] == pinned
+    finally:
+        entry.chat_template = pinned
+        db_session.commit()
+
+
+def _private_base(db_session, org_id, template="qwen"):
+    """A finetunable catalogue entry private to `org_id`."""
+    from models import ModelCatalog
+    entry = ModelCatalog(
+        display_name="Private base", source_type="huggingface",
+        source_ref="someone/private-7b", source_revision="b" * 40,
+        runtime="vllm", runtime_model_id="someone/private-7b",
+        enabled=True, status="active", chat_template=template, org_id=org_id,
+    )
+    db_session.add(entry)
+    db_session.commit()
+    return entry
+
+
+def test_create_refuses_another_orgs_private_base(_engine, auth_client, good_file, db_session):
+    """A private base answers as an id that names nothing: a caller holding it
+    learns neither that it exists nor the source and revision it pins."""
+    from models import Organization
+    other = Organization(name="Someone else")
+    db_session.add(other)
+    db_session.flush()
+    private = _private_base(db_session, other.id)
+    try:
+        res = _create(auth_client, good_file, model=private.id)
+        assert res.status_code == 400
+        detail = res.json()["detail"]
+        assert "not a finetune-eligible catalogue entry" in detail
+        assert private.source_ref not in detail
+        assert private.source_revision not in detail
+    finally:
+        db_session.delete(private)
+        db_session.commit()
+
+
+def test_create_accepts_a_private_base_for_a_member_of_its_org(_engine, make_file, db_session):
+    """The rule is visibility, not privacy: the owning org's members train it."""
+    user = _fresh_user(_engine)
+    private = _private_base(db_session, _own_org_id(_engine, user))
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+    try:
+        with _client_for(_engine, user) as client:
+            res = client.post("/v1/fine_tuning/jobs",
+                              json={"model": private.id, "training_file": file_id})
+        assert res.status_code == 200, res.text
+        assert res.json()["model"] == private.id
+    finally:
+        db_session.delete(private)
+        db_session.commit()
+
+
+def test_poll_pins_the_template_of_a_job_that_predates_the_column(
+        _engine, auth_client, worker_client, good_file):
+    """A job written before finetune_jobs.chat_template existed reads the
+    catalogue entry once, and carries the template itself from then on."""
+    from models import FinetuneJob
+    job_id = _create(auth_client, good_file).json()["id"]
+    db = sessionmaker(bind=_engine)()
+    db.query(FinetuneJob).filter(FinetuneJob.id == job_id).update({"chat_template": None})
+    db.commit()
+    db.close()
+
+    claimed = worker_client.post("/workers/finetune-poll",
+                                 json={"worker_id": worker_client.worker_id}).json()["job"]
+    assert claimed["chat_template"] == "qwen"
+
+    db = sessionmaker(bind=_engine)()
+    pinned = db.query(FinetuneJob).filter(FinetuneJob.id == job_id).first().chat_template
+    db.close()
+    assert pinned == "qwen"
+
+
+def test_trainable_suggestions_name_no_other_orgs_private_bases(auth_client, good_file, db_session):
+    """The refusal lists what the caller may train, so it cannot leak another
+    org's catalogue ids."""
+    from models import ModelCatalog, Organization
+    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
+    pinned = entry.chat_template
+    other = Organization(name="Someone else")
+    db_session.add(other)
+    db_session.flush()
+    private = _private_base(db_session, other.id)
+    entry.chat_template = None
+    db_session.commit()
+    try:
+        detail = _create(auth_client, good_file).json()["detail"]
+        assert private.id not in detail
+    finally:
+        entry.chat_template = pinned
+        db_session.delete(private)
+        db_session.commit()

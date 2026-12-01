@@ -40,15 +40,16 @@ def build(job: Job, workdir: Path, *, has_validation: bool) -> tuple[dict, dict]
     sits in workdir/data/{train,validation}.jsonl."""
     if job.method != "supervised":
         raise UnsupportedJob(f"method '{job.method}' is not supported by this runner yet")
-    # The backend owns the table of trainable bases (finetune_contract.
-    # CHAT_TEMPLATES) and sends the base's template with the job. A wrong
-    # template trains without error and serves garbage, so a job without one
-    # is refused.
+    # The chat template must be the one the base was trained with, or the
+    # adapter learns the wrong turn markers. It comes from the base's
+    # catalogue entry (chat_template in backend/catalog/models.yaml) via the
+    # poll payload, so the API's trainable check and this one can't drift.
+    # Refuse rather than guess: a wrong template trains fine and serves garbage.
     template = job.chat_template
     if not template:
         raise UnsupportedJob(
-            f"the job names no chat template for base model '{job.source_ref}'; "
-            "a base must be in the backend's finetune_contract.CHAT_TEMPLATES to be trained")
+            f"no chat template is configured for base model '{job.source_ref}'; "
+            "set chat_template on its catalogue entry before training on it")
 
     dataset_info = {"train": _dataset_entry("train.jsonl")}
     config = {
