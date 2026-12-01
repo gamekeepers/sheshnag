@@ -824,6 +824,77 @@ def test_queued_job_trains_with_the_template_it_was_created_with(
         db_session.commit()
 
 
+def _private_base(db_session, org_id, template="qwen"):
+    """A finetunable catalogue entry private to `org_id`."""
+    from models import ModelCatalog
+    entry = ModelCatalog(
+        display_name="Private base", source_type="huggingface",
+        source_ref="someone/private-7b", source_revision="b" * 40,
+        runtime="vllm", runtime_model_id="someone/private-7b",
+        enabled=True, status="active", chat_template=template, org_id=org_id,
+    )
+    db_session.add(entry)
+    db_session.commit()
+    return entry
+
+
+def test_create_refuses_another_orgs_private_base(_engine, auth_client, good_file, db_session):
+    """A private base answers as an id that names nothing: a caller holding it
+    learns neither that it exists nor the source and revision it pins."""
+    from models import Organization
+    other = Organization(name="Someone else")
+    db_session.add(other)
+    db_session.flush()
+    private = _private_base(db_session, other.id)
+    try:
+        res = _create(auth_client, good_file, model=private.id)
+        assert res.status_code == 400
+        detail = res.json()["detail"]
+        assert "not a finetune-eligible catalogue entry" in detail
+        assert private.source_ref not in detail
+        assert private.source_revision not in detail
+    finally:
+        db_session.delete(private)
+        db_session.commit()
+
+
+def test_create_accepts_a_private_base_for_a_member_of_its_org(_engine, make_file, db_session):
+    """The rule is visibility, not privacy: the owning org's members train it."""
+    user = _fresh_user(_engine)
+    private = _private_base(db_session, _own_org_id(_engine, user))
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+    try:
+        with _client_for(_engine, user) as client:
+            res = client.post("/v1/fine_tuning/jobs",
+                              json={"model": private.id, "training_file": file_id})
+        assert res.status_code == 200, res.text
+        assert res.json()["model"] == private.id
+    finally:
+        db_session.delete(private)
+        db_session.commit()
+
+
+def test_poll_pins_the_template_of_a_job_that_predates_the_column(
+        _engine, auth_client, worker_client, good_file):
+    """A job written before finetune_jobs.chat_template existed reads the
+    catalogue entry once, and carries the template itself from then on."""
+    from models import FinetuneJob
+    job_id = _create(auth_client, good_file).json()["id"]
+    db = sessionmaker(bind=_engine)()
+    db.query(FinetuneJob).filter(FinetuneJob.id == job_id).update({"chat_template": None})
+    db.commit()
+    db.close()
+
+    claimed = worker_client.post("/workers/finetune-poll",
+                                 json={"worker_id": worker_client.worker_id}).json()["job"]
+    assert claimed["chat_template"] == "qwen"
+
+    db = sessionmaker(bind=_engine)()
+    pinned = db.query(FinetuneJob).filter(FinetuneJob.id == job_id).first().chat_template
+    db.close()
+    assert pinned == "qwen"
+
+
 def test_trainable_suggestions_name_no_other_orgs_private_bases(auth_client, good_file, db_session):
     """The refusal lists what the caller may train, so it cannot leak another
     org's catalogue ids."""
@@ -833,13 +904,7 @@ def test_trainable_suggestions_name_no_other_orgs_private_bases(auth_client, goo
     other = Organization(name="Someone else")
     db_session.add(other)
     db_session.flush()
-    private = ModelCatalog(
-        display_name="Private base", source_type="huggingface",
-        source_ref="someone/private-7b", source_revision="b" * 40,
-        runtime="vllm", runtime_model_id="someone/private-7b",
-        enabled=True, status="active", chat_template="qwen", org_id=other.id,
-    )
-    db_session.add(private)
+    private = _private_base(db_session, other.id)
     entry.chat_template = None
     db_session.commit()
     try:

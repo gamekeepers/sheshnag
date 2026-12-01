@@ -254,6 +254,10 @@ and heartbeats again at once, so its next poll settles the job it held:
 
 - Catalogue HF entries must be pinned to commit SHAs. The API refuses to
   finetune any base whose `source_revision` is not a 40-hex SHA.
+- A base must be one the caller can see: a public catalogue entry, or one
+  belonging to an organization they are a member of. A private entry answers
+  as an id that names nothing, so holding one reveals neither its existence
+  nor the source and revision it pins.
 - A base is trainable only with a `chat_template` on its catalogue entry. It
   must be the template the base was trained with: a wrong one trains without
   error and serves garbage, so the API refuses a base without it, and the

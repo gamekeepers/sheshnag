@@ -180,7 +180,7 @@ def create_fine_tuning_job(
 ):
     user, api_key = ctx
 
-    entry = get_base_model_entry(db, req.model)
+    entry = get_base_model_entry(db, req.model, user)
     if not entry:
         raise HTTPException(
             status_code=400,

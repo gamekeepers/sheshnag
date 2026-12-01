@@ -741,11 +741,14 @@ def poll_finetune_job(
 
     target_modules = job.target_modules
     # The job carries the template it was created with. Where it is absent the
-    # job predates the column, so the catalogue entry answers for it.
+    # job predates the column: the catalogue entry answers for it, and the
+    # answer is written onto the job, so the job is pinned from here on.
     chat_template = job.chat_template
     if chat_template is None:
         entry = db.query(ModelCatalog).filter(ModelCatalog.id == job.base_model_id).first()
         chat_template = entry.chat_template if entry else None
+        job.chat_template = chat_template
+        db.commit()
     return {
         "job": {
             "job_id":                    job.id,
