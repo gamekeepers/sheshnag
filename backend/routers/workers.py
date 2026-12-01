@@ -740,9 +740,12 @@ def poll_finetune_job(
     db.refresh(job)
 
     target_modules = job.target_modules
-    # The template is a property of the pinned base weights, so read it from
-    # the catalogue entry even if that entry was disabled after the job queued.
-    base_entry = db.query(ModelCatalog).filter(ModelCatalog.id == job.base_model_id).first()
+    # The job carries the template it was created with. Where it is absent the
+    # job predates the column, so the catalogue entry answers for it.
+    chat_template = job.chat_template
+    if chat_template is None:
+        entry = db.query(ModelCatalog).filter(ModelCatalog.id == job.base_model_id).first()
+        chat_template = entry.chat_template if entry else None
     return {
         "job": {
             "job_id":                    job.id,
@@ -753,7 +756,7 @@ def poll_finetune_job(
             "base_model_id":             job.base_model_id,
             "source_ref":                job.base_source_ref,
             "source_revision":           job.base_source_revision,
-            "chat_template":             base_entry.chat_template if base_entry else None,
+            "chat_template":             chat_template,
             "lora_rank":                 job.lora_rank,
             "lora_alpha":                job.lora_alpha,
             "lora_dropout":              job.lora_dropout,

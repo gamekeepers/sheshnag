@@ -184,7 +184,9 @@ supervises a run.
 
 1. `POST /workers/finetune-poll`: claims the oldest `queued` job of the
    worker's org whose training VRAM fits the worker's **free** VRAM (from its
-   last heartbeat), moves it to `running`, and returns the hyperparameters,
+   last heartbeat, where a worker that has reported none fits nothing and one
+   that has reported nothing yet fits anything), moves it to `running`, and
+   returns the hyperparameters,
    the pinned base, its `chat_template`, `dataset_path`, `engine` and
    `engine_image`. The runner runs the `engine_image` it is sent, so the
    backend's pin is the one used. A runner polls only between jobs, so a poll
@@ -255,6 +257,7 @@ and heartbeats again at once, so its next poll settles the job it held:
 - A base is trainable only with a `chat_template` on its catalogue entry. It
   must be the template the base was trained with: a wrong one trains without
   error and serves garbage, so the API refuses a base without it, and the
-  runner takes the template from the poll payload.
+  runner takes the template from the poll payload. The template is pinned on
+  the job with the base, so editing the entry leaves a queued job alone.
 - Training VRAM is estimated as 3.2× the catalogue's inference `vram_gb`,
   measured for bf16 LoRA at the contract defaults.

@@ -17,7 +17,7 @@ is fp32 logits over Qwen's 152k vocabulary, which does not grow with
 parameter count, so 3.2x overestimates for larger bases; that errs on
 the side of not scheduling a job that would OOM.
 """
-from models import ModelCatalog
+from models import ModelCatalog, OrganizationMembership
 
 _TRAINING_VRAM_MULTIPLIER = 3.2
 
@@ -37,15 +37,27 @@ def get_base_model_entry(db, base_model_id: str):
     ).first()
 
 
-def trainable_base_entries(db):
+def trainable_base_entries(db, user=None):
     """Finetune-eligible entries that also have a chat template, i.e. the
-    bases forge-runner can actually train. Used to name them in errors."""
-    return db.query(ModelCatalog).filter(
+    bases forge-runner can actually train. Used to name them in errors.
+
+    Scoped to what `user` may see, the way /v1/models is: public entries
+    (org_id NULL) plus their own orgs' entries, and everything for a
+    superadmin. Without a user every entry is returned, so pass one wherever
+    the result reaches a caller.
+    """
+    entries = db.query(ModelCatalog).filter(
         ModelCatalog.source_type == "huggingface",
         ModelCatalog.enabled.is_(True),
         ModelCatalog.status == "active",
         ModelCatalog.chat_template.isnot(None),
     ).all()
+    if user is None or user.platform_role == "superadmin":
+        return entries
+    member_org_ids = {m.org_id for m in db.query(OrganizationMembership.org_id).filter(
+        OrganizationMembership.user_id == user.id,
+    )}
+    return [e for e in entries if e.org_id is None or e.org_id in member_org_ids]
 
 
 def is_base_model_supported(db, base_model_id: str) -> bool:
@@ -79,9 +91,9 @@ class FinetunePicker:
         # Free VRAM, not total: on a shared card the total says nothing
         # about room for training. forge-runner heartbeats report free memory
         # here; its --min-free-vram-gb check is a second guard, not the only one.
-        # None until the first heartbeat, 0.0 when the worker could not
-        # measure it (heartbeats default the field) — both mean unknown.
-        vram = worker.vram_available_gb or None
+        # None where no heartbeat has reported free memory, which fits any job;
+        # 0.0 is a measurement, and a card with nothing free fits nothing.
+        vram = worker.vram_available_gb
 
         for job in available_jobs:
             required = training_vram_required(db, job.base_model_id)

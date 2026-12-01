@@ -199,7 +199,7 @@ def create_fine_tuning_job(
     if not entry.chat_template:
         # Without a curated chat template forge-runner refuses the job, but
         # only after it has queued and been claimed. Refuse it here instead.
-        trainable = sorted(e.id for e in trainable_base_entries(db))
+        trainable = sorted(e.id for e in trainable_base_entries(db, user))
         raise HTTPException(
             status_code=400,
             detail=f"model: catalogue entry '{entry.id}' has no chat template configured, "
@@ -220,6 +220,7 @@ def create_fine_tuning_job(
         base_model_id=entry.id,
         base_source_ref=entry.source_ref or entry.runtime_model_id,
         base_source_revision=entry.source_revision,
+        chat_template=entry.chat_template,
         training_file_id=req.training_file,
         validation_file_id=req.validation_file,
         method=req.method.type,

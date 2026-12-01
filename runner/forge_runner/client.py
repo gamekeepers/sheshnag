@@ -32,7 +32,7 @@ class BackendClient:
         return res.json()["worker_id"]
 
     def heartbeat(self, worker_id: str, *, busy: bool, job_id: Optional[str],
-                  vram_total_gb: float, vram_free_gb: float) -> None:
+                  vram_total_gb: float, vram_free_gb: Optional[float]) -> None:
         try:
             self._http.post(f"/workers/{worker_id}/heartbeat", json={
                 "activity": "busy" if busy else "idle", "current_job_id": job_id,

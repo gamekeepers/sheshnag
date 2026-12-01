@@ -656,8 +656,8 @@ def test_lost_runner_fails_job_instead_of_requeueing(_engine, auth_client, worke
 @pytest.mark.parametrize("vram_free, claims", [
     (4.0, False),    # 48 GB card with 4 GB free: 1.5 GB x 3.2 = 4.8 GB needed
     (48.0, True),
-    (0.0, True),     # worker could not measure VRAM: unknown, not "zero"
-    (None, True),    # no heartbeat yet
+    (0.0, False),    # a card with nothing free fits nothing
+    (None, True),    # no heartbeat has reported free memory yet
 ])
 def test_picker_vram_fit(_engine, auth_client, worker_client, good_file, vram_free, claims):
     """Fit is against free VRAM: the card's total says nothing about room
@@ -750,8 +750,12 @@ def test_poll_drops_the_assignment_of_a_job_cancelled_while_running(
     assert left == 0
     assert auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}").json()["status"] == "cancelled"
 @contextlib.contextmanager
-def _worker_in_new_org(engine):
-    """A worker client registered in a brand-new org (its own user and key)."""
+def _worker_in_new_org(engine, member=None):
+    """A worker client registered in a brand-new org (its own user and key).
+
+    `member` joins that user to the new org as well, so they can submit jobs
+    under it — which is how one dataset comes to be used by jobs in two orgs.
+    """
     from main import app
     from auth import hash_api_key
     from database import get_db
@@ -767,26 +771,81 @@ def _worker_in_new_org(engine):
     worker = Worker(org_id=org_id, hostname="other-worker", status="online",
                     vram_total_gb=48, vram_available_gb=48)
     db.add(worker)
+    if member is not None:
+        db.add(OrganizationMembership(org_id=org_id, user_id=member.id, role="admin"))
     db.commit()
     db.close()
     app.dependency_overrides[get_db] = _make_override(engine)
     with TestClient(app) as client:
         client.headers["Authorization"] = f"Bearer {raw}"
         client.worker_id = worker.id
+        client.org_id = org_id
         yield client
 
 
-def test_shared_training_file_readable_by_each_assigned_worker(_engine, auth_client, worker_client, good_file):
-    """A dataset reused across two jobs stays readable by the worker holding
-    either of them, and a worker outside the job's org reads neither."""
+def test_shared_training_file_readable_by_each_assigned_worker(_engine, _test_user, auth_client,
+                                                               worker_client, good_file):
+    """One dataset, two jobs the owner submitted under two of their orgs: the
+    worker holding either job reads it, and an unrelated org's worker cannot.
+    Every assignment counts, so neither worker depends on being found first."""
     first = _claim(auth_client, worker_client, good_file)
-    second_id = _create(auth_client, good_file, seed=7).json()["id"]
 
-    assert worker_client.get(first["dataset_path"]).status_code == 200
-    assert auth_client.get(f"/v1/fine_tuning/jobs/{second_id}").json()["status"] == "queued"
+    with _worker_in_new_org(_engine, member=_test_user) as second:
+        created = _create(auth_client, good_file, organization_id=second.org_id, seed=7)
+        assert created.status_code == 200, created.text
+        claimed = second.post("/workers/finetune-poll",
+                              json={"worker_id": second.worker_id}).json()["job"]
+        assert claimed["job_id"] == created.json()["id"]
+        assert claimed["dataset_path"] == first["dataset_path"]
+
+        assert second.get(claimed["dataset_path"]).status_code == 200
+        assert worker_client.get(first["dataset_path"]).status_code == 200
 
     with _worker_in_new_org(_engine) as stranger:
-        offered = stranger.post("/workers/finetune-poll",
-                                json={"worker_id": stranger.worker_id}).json()["job"]
-        assert offered is None
         assert stranger.get(first["dataset_path"]).status_code == 403
+
+
+def test_queued_job_trains_with_the_template_it_was_created_with(
+        auth_client, worker_client, good_file, db_session):
+    """The template is pinned with the base, so editing the catalogue entry
+    cannot reconfigure a job that has already queued."""
+    from models import ModelCatalog
+    _create(auth_client, good_file)
+    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
+    pinned = entry.chat_template
+    entry.chat_template = "llama3"
+    db_session.commit()
+    try:
+        job = worker_client.post("/workers/finetune-poll",
+                                 json={"worker_id": worker_client.worker_id}).json()["job"]
+        assert job["chat_template"] == pinned
+    finally:
+        entry.chat_template = pinned
+        db_session.commit()
+
+
+def test_trainable_suggestions_name_no_other_orgs_private_bases(auth_client, good_file, db_session):
+    """The refusal lists what the caller may train, so it cannot leak another
+    org's catalogue ids."""
+    from models import ModelCatalog, Organization
+    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
+    pinned = entry.chat_template
+    other = Organization(name="Someone else")
+    db_session.add(other)
+    db_session.flush()
+    private = ModelCatalog(
+        display_name="Private base", source_type="huggingface",
+        source_ref="someone/private-7b", source_revision="b" * 40,
+        runtime="vllm", runtime_model_id="someone/private-7b",
+        enabled=True, status="active", chat_template="qwen", org_id=other.id,
+    )
+    db_session.add(private)
+    entry.chat_template = None
+    db_session.commit()
+    try:
+        detail = _create(auth_client, good_file).json()["detail"]
+        assert private.id not in detail
+    finally:
+        entry.chat_template = pinned
+        db_session.delete(private)
+        db_session.commit()
