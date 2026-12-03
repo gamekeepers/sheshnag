@@ -330,6 +330,7 @@ count.
 | 400 `model: … is pinned to 'main', not a commit SHA` | the catalogue entry isn't pinned | ask the deployment's admin |
 | 400 `training_file: file '…' was uploaded with purpose 'batch'` | wrong upload purpose | upload again with `purpose=fine-tune` |
 | 400 / 403 `training_file: file '…' not found` / `you don't own file` | wrong id, or someone else's file | use the id from your own upload |
+| 400 `organization_id: you belong to several organizations …` | you're in more than one org and named none | name the org whose runners should train the job |
 | 400 / 403 `organization_id: …` | org doesn't exist, or you aren't a member | name one of your orgs, or leave it out |
 
 ### The dataset failed validation
