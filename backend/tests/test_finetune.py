@@ -549,13 +549,57 @@ def test_parallel_tool_results_count_as_one_turn(tmp_path):
 def test_job_refuses_tools_on_a_base_without_a_tool_format(auth_client, make_file):
     """TinyLlama's zephyr template has no tool-call format: refuse, naming the bases that do."""
     file_id = make_file(_jsonl([_example()] * 11 + [_tool_example()]))
-    job_id = auth_client.post("/v1/fine_tuning/jobs", json={
-        "model": "tinyllama-1-1b-chat-hf", "training_file": file_id}).json()["id"]
+    job_id = _create(auth_client, file_id, model="tinyllama-1-1b-chat-hf").json()["id"]
     job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
     assert job["status"] == "failed"
     detail = job["error"]["details"][0]
     assert detail["code"] == "tools_unsupported_base" and detail["line"] == 12
     assert BASE in detail["hint"] and "zephyr" in detail["hint"]
+
+
+def test_tool_hint_names_no_other_orgs_private_base(auth_client, make_file, db_session):
+    """The tools refusal lists tool-capable bases, scoped like /v1/models: a
+    private qwen base in someone else's org is not offered as the fix."""
+    from models import Organization
+    other = Organization(name="Tool base owner")
+    db_session.add(other)
+    db_session.flush()
+    private = _private_base(db_session, other.id, template="qwen")
+    file_id = make_file(_jsonl([_example()] * 11 + [_tool_example()]))
+    try:
+        job_id = _create(auth_client, file_id, model="tinyllama-1-1b-chat-hf").json()["id"]
+        hint = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()["error"]["details"][0]["hint"]
+        assert BASE in hint
+        assert private.id not in hint
+    finally:
+        db_session.delete(private)
+        db_session.commit()
+
+
+def test_tool_check_reads_the_template_pinned_on_the_job(
+        auth_client, make_file, db_session, monkeypatch):
+    """Tools are judged against the template the job will train with, not the
+    catalogue's value at validation time."""
+    from models import ModelCatalog
+    import routers.finetune as router
+    entry = db_session.query(ModelCatalog).filter(ModelCatalog.id == BASE).first()
+    pinned = entry.chat_template
+    file_id = make_file(_jsonl([_tool_example()] * 12))
+    real = router.validate_finetune_job
+
+    def edit_catalogue_then_validate(job_id, *a, **kw):
+        entry.chat_template = "zephyr"   # edited after the job pinned "qwen"
+        db_session.commit()
+        return real(job_id, *a, **kw)
+
+    monkeypatch.setattr(router, "validate_finetune_job", edit_catalogue_then_validate)
+    try:
+        job_id = _create(auth_client, file_id).json()["id"]
+        job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+        assert job["status"] == "queued", job.get("error")
+    finally:
+        entry.chat_template = pinned
+        db_session.commit()
 
 
 def test_job_with_tools_on_qwen_queues(auth_client, make_file):

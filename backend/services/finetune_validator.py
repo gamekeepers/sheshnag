@@ -31,7 +31,8 @@ from typing import Callable, List, Optional
 
 from database import SessionLocal
 from finetune_contract import TOOL_CALLING_TEMPLATES
-from models import FinetuneJob, File as FileModel, ModelCatalog
+from finetune_picker import trainable_base_entries
+from models import FinetuneJob, File as FileModel, User
 from services.finetune_events import emit_event, transition
 
 logger = logging.getLogger(__name__)
@@ -591,18 +592,20 @@ def _summarise(errors: List[ValidationError], total: int) -> str:
     return f"{where}{first.message} — fix: {first.hint}{more}"
 
 
-def _tools_unsupported_hint(db, base_model_id: str) -> Optional[str]:
-    """None if the base can be trained on tool calls, else the fix to show."""
-    entry = db.query(ModelCatalog).filter(ModelCatalog.id == base_model_id).first()
-    template = entry.chat_template if entry else None
+def _tools_unsupported_hint(db, job) -> Optional[str]:
+    """None if the job's base can be trained on tool calls, else the fix to show.
+
+    Reads the template pinned on the job, the one it will train with, not the
+    catalogue's current value. Names only bases the job's owner can see, by
+    the rule /v1/models applies, so the hint leaks no other org's private ids.
+    """
+    template = job.chat_template
     if template in TOOL_CALLING_TEMPLATES:
         return None
-    able = sorted(e.id for e in db.query(ModelCatalog).filter(
-        ModelCatalog.source_type == "huggingface",
-        ModelCatalog.enabled.is_(True),
-        ModelCatalog.status == "active",
-        ModelCatalog.chat_template.in_(TOOL_CALLING_TEMPLATES),
-    ))
+    owner = db.query(User).filter(User.id == job.user_id).first()
+    able = sorted(e.id for e in trainable_base_entries(db, owner)
+                  if e.chat_template in TOOL_CALLING_TEMPLATES)
+    base_model_id = job.base_model_id
     return (f"'{base_model_id}' uses the '{template}' chat template, which has no tool-call "
             f"format; submit the job on one of {able or 'no base yet'}, or remove the "
             "tools, tool_calls and tool turns from the dataset")
@@ -620,7 +623,7 @@ def validate_finetune_job(job_id: str, session_factory=None, token_counter_loade
             return False
 
         count_tokens, method = token_counter_loader(job.base_source_ref, job.base_source_revision)
-        tools_unsupported = _tools_unsupported_hint(db, job.base_model_id)
+        tools_unsupported = _tools_unsupported_hint(db, job)
 
         for param, file_id in (("training_file", job.training_file_id),
                                ("validation_file", job.validation_file_id)):
