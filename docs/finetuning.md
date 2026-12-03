@@ -406,5 +406,7 @@ would fail the same way again.
 
 - [Finetuning contract](reference/finetune-contract.md): statuses, tables,
   the worker protocol and the serving limits in full
+- [Lend a GPU for finetuning](finetuning-provider.md): what a training
+  worker needs, and what it occupies
 - [Run your prompts](using-sheshnag.md): the batch API, same key and same
   `/v1/files`
