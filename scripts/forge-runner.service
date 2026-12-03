@@ -1,0 +1,40 @@
+# systemd USER unit — forge-runner, the finetuning runner (runner/).
+# Install to ~/.config/systemd/user/ and manage with `systemctl --user`.
+# Rootless by design. %h expands to the user's home directory.
+#
+# Paths match runner/README.md: the venv at ~/venvs/forge-runner, with
+# forge-runner installed into it. A unit pointing elsewhere enables cleanly
+# and then crash-loops every 10s.
+#
+# ~/.forge-runner/env must exist and set at least:
+#   FORGE_BACKEND_URL=https://sheshnag.example.org
+#   FORGE_API_KEY=gk-...        # a worker key of the org whose jobs it runs
+#   HF_HOME=/srv/forge/hf-cache # where the base models are pre-cached
+# Keep it mode 0600: it holds the worker key. It is required, not optional:
+# without a key `serve` exits 2 straight away, and a missing file is the
+# clearer error.
+#
+# The user needs to be in the `docker` group: training runs as
+# `docker run` of the engine image the backend pins.
+#
+# Stopping: systemd sends SIGTERM; the runner stops the training container
+# and reports the job failed (`runner_stopped`, retryable) before it exits,
+# so the job does not sit in `running` until the 10-minute runner_lost sweep.
+# TimeoutStopSec leaves room for `docker stop` and that report.
+#
+# To keep it running with nobody logged in:  loginctl enable-linger $USER
+[Unit]
+Description=Sheshnag forge-runner (finetuning jobs)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.forge-runner/env
+ExecStart=%h/venvs/forge-runner/bin/forge-runner serve --work-dir %h/forge-runner/jobs
+Restart=always
+RestartSec=10
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target
