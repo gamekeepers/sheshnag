@@ -377,6 +377,8 @@ would fail the same way again.
 | `no_trainable_examples` | no | nothing survived the chat template and cutoff; check the last turn is the assistant's and examples fit `max_seq_length` |
 | `invalid_dataset` | no | a line couldn't be converted for training; validate the file again |
 | `runner_lost` | no | the training worker stopped responding for 10 minutes; resubmit. A job is never restarted from step 0 without telling you. |
+| `runner_restarted` | no, once a step was logged | the training worker restarted mid-run and the progress was lost; resubmit. Before the first step the job is requeued instead. |
+| `runner_stopped` | yes | the worker's owner stopped the runner during the run |
 | `unservable_adapter` | no | the adapter wouldn't load on vLLM; a platform bug, report it with the job id |
 | `runner_config_rejected`, `unsupported_job`, `base_revision_missing`, `base_model_unavailable` | no | a platform or catalogue problem; report it with the job id |
 | `network_error`, `worker_disk_full`, `engine_not_started`, `engine_killed`, `dataset_download_failed`, `adapter_missing`, `adapter_upload_failed`, `runner_error`, `training_failed` | yes | a worker problem; if the job fails after 3 attempts, report it with the job id |
@@ -385,5 +387,7 @@ would fail the same way again.
 
 - [Finetuning contract](reference/finetune-contract.md): statuses, tables,
   the worker protocol and the serving limits in full
+- [Lend a GPU for finetuning](finetuning-provider.md): what a training
+  worker needs, and what it occupies
 - [Run your prompts](using-sheshnag.md): the batch API, same key and same
   `/v1/files`
