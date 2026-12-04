@@ -209,23 +209,6 @@ calls:
 The adapter zip holds `adapter_config.json` and `adapter_model.safetensors`
 (about 35 MB at rank 16 on the 0.5B base).
 
-### The OpenAI SDK
-
-`client.files.create(..., purpose="fine-tune")`,
-`client.fine_tuning.jobs.create(model=..., training_file=..., suffix=...)` and
-`client.fine_tuning.jobs.list()` work against `base_url=$SHESHNAG_URL/v1`
-(checked with `openai` 3.55). Two things don't carry over:
-
-- **Hyperparameters go in the top-level `hyperparameters` argument**, e.g.
-  `hyperparameters={"n_epochs": 3}`. OpenAI's newer nested
-  `method={"type": "supervised", "supervised": {"hyperparameters": …}}` is
-  refused with a 422, as is `learning_rate_multiplier`: Sheshnag takes an
-  absolute `learning_rate`.
-- **`lora`** is a Sheshnag extension the SDK has no parameter for; pass it in
-  `extra_body`.
-
-Plain HTTP, as above, avoids both.
-
 ## Use the adapter
 
 Load it on **the exact base revision the job reports**
