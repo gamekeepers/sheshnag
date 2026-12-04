@@ -124,6 +124,11 @@ keys during worker registration — it derives the owning org from the key.
 |---|---|---|
 | `GET` | `/v1/models` | Selectable catalogue entries (public + caller's org) |
 
+Each entry carries `finetunable`: `true` when `POST /v1/fine_tuning/jobs`
+would accept it as a base, meaning an active huggingface entry pinned to a
+commit SHA with a curated chat template. The dashboard's Finetune tab
+lists exactly these.
+
 ### Pool — `/v1/pool` (auth optional)
 
 | Method | Endpoint | Description |
