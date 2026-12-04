@@ -17,6 +17,8 @@ is fp32 logits over Qwen's 152k vocabulary, which does not grow with
 parameter count, so 3.2x overestimates for larger bases; that errs on
 the side of not scheduling a job that would OOM.
 """
+import re
+
 from sqlalchemy import or_
 
 from models import ModelCatalog, OrganizationMembership
@@ -61,6 +63,25 @@ def get_base_model_entry(db, base_model_id: str, user=None):
     if scope is not None:
         query = query.filter(scope)
     return query.first()
+
+
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def is_finetunable(entry) -> bool:
+    """Would POST /v1/fine_tuning/jobs accept this entry as a base?
+
+    The same checks create applies, in one place for the dashboard to read:
+    an active, enabled huggingface entry, pinned to a commit SHA, with a
+    curated chat template. Visibility is the caller's to apply.
+    """
+    return bool(
+        entry.source_type == "huggingface"
+        and entry.enabled
+        and entry.status == "active"
+        and _COMMIT_SHA.fullmatch(entry.source_revision or "")
+        and entry.chat_template
+    )
 
 
 def trainable_base_entries(db, user=None):

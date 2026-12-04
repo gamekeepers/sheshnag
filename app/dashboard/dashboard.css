@@ -619,9 +619,15 @@ td.mono {
   color: var(--dim);
 }
 
-.badge.completed {
+.badge.completed,
+.badge.succeeded {
   color: var(--online);
   border-color: rgba(74, 222, 128, 0.3);
+}
+/* Finetune jobs validate their file before queueing. */
+.badge.validating_files {
+  color: var(--busy);
+  border-color: rgba(251, 191, 36, 0.3);
 }
 .badge.in_progress {
   color: var(--accent);
@@ -2029,3 +2035,65 @@ mark.grid-diverge {
   .grid-arms { grid-template-columns: minmax(0, 1fr); }
   .playground-params { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ===================== FINETUNE ===================== */
+/* A create form beside a job rail and the selected job. Reuses .panel,
+   .field, .badge and .batch-rail; only the layout and the error list are new. */
+.ft-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) 1fr;
+  gap: 1.5rem;
+  align-items: start;
+}
+@media (max-width: 900px) {
+  .ft-layout { grid-template-columns: 1fr; }
+}
+.ft-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 0 1rem;
+}
+.ft-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1rem;
+  font-size: 0.84rem;
+  margin: 0.75rem 0 1rem;
+}
+.ft-facts dt { color: var(--dim); }
+.ft-facts dd { margin: 0; overflow-wrap: anywhere; }
+.ft-errors {
+  list-style: none;
+  padding: 0;
+  margin: 0.75rem 0 0;
+  display: grid;
+  gap: 0.6rem;
+}
+.ft-errors li {
+  border-left: 2px solid var(--danger);
+  padding-left: 0.75rem;
+  font-size: 0.84rem;
+}
+.ft-errors .ft-fix { color: var(--dim); margin-top: 0.15rem; }
+.ft-events {
+  max-height: 320px;
+  overflow-y: auto;
+  font-size: 0.8rem;
+  display: grid;
+  gap: 0.3rem;
+}
+.ft-events .ft-ev-error { color: var(--danger); }
+.ft-events .ft-ev-warn { color: var(--busy); }
+.ft-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+  margin: 0.5rem 0 0.25rem;
+}
+.ft-progress > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+.ft-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }

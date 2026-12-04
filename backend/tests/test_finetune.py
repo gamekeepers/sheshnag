@@ -573,6 +573,18 @@ def test_upload_rejects_non_adapter_zip(auth_client, worker_client, good_file):
     assert auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}").json()["status"] == "running"
 
 
+def test_models_flag_exactly_the_bases_create_accepts(auth_client, good_file):
+    """The dashboard's base picker lists `finetunable` models: every one must
+    be accepted by create, and every other model refused."""
+    models = auth_client.get("/v1/models").json()["data"]
+    flagged = {m["id"] for m in models if m["finetunable"]}
+    assert BASE in flagged
+    assert not any(m["finetunable"] for m in models if m["source_type"] != "huggingface")
+    for m in models:
+        res = _create(auth_client, good_file, model=m["id"])
+        assert (res.status_code == 200) == (m["id"] in flagged), (m["id"], res.text)
+
+
 def test_cancel_running_job_tells_worker_to_stop(auth_client, worker_client, good_file):
     job = _claim(auth_client, worker_client, good_file)
     auth_client.post(f"/v1/fine_tuning/jobs/{job['job_id']}/cancel")
