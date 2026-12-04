@@ -14,8 +14,10 @@
 # without a key `serve` exits 2 straight away, and a missing file is the
 # clearer error.
 #
-# The user needs to be in the `docker` group: training runs as
-# `docker run` of the engine image the backend pins.
+# Training runs as `docker run` of the engine image the backend pins, so
+# `docker` must work for this user without sudo: rootless Docker (as on
+# watchtower, where the CLI's `rootless` context finds the user's socket
+# with no group needed), or membership of the `docker` group.
 #
 # Stopping: systemd sends SIGTERM; the runner stops the training container
 # and reports the job failed (`runner_stopped`, retryable) before it exits,

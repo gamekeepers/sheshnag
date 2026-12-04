@@ -59,7 +59,9 @@ loginctl enable-linger "$USER"     # keep running with nobody logged in
 journalctl --user -u forge-runner -f
 ```
 
-The user must be in the `docker` group. Pull the engine image by the digest
+`docker` must work for the user without sudo: rootless Docker (its `rootless`
+context needs no group), or membership of the `docker` group. Check with
+`docker info` as that user before enabling the unit. Pull the engine image by the digest
 the backend pins before the first job, and pre-cache every base model on the
 deployment's menu under `HF_HOME`, so a job does not start with a download.
 `systemctl --user stop forge-runner` stops a running job's container and
