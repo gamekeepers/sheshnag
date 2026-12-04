@@ -70,6 +70,27 @@ def validator_uses_test_db(_engine, monkeypatch):
                         lambda ref, rev: (_ws_count, "test:whitespace"))
 
 
+@pytest.fixture(autouse=True)
+def no_active_job_limits(monkeypatch):
+    """The suite's tests share one user and leave jobs unfinished, so the
+    active-job limits would refuse most creates. Tests of the limits set them
+    back with `job_limits`."""
+    import routers.finetune as router
+    monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_USER", 10**6)
+    monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_ORG", 10**6)
+
+
+@pytest.fixture
+def job_limits(monkeypatch):
+    """Set the active-job limits for one test: job_limits(user=1, org=2)."""
+    import routers.finetune as router
+
+    def set_limits(user=10**6, org=10**6):
+        monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_USER", user)
+        monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_ORG", org)
+    return set_limits
+
+
 def _example(user="hi there", assistant="hello, how can I help"):
     return {"messages": [{"role": "user", "content": user},
                          {"role": "assistant", "content": assistant}]}
@@ -571,6 +592,105 @@ def test_upload_rejects_non_adapter_zip(auth_client, worker_client, good_file):
     res = _upload(worker_client, job["job_id"], b"not a zip")
     assert res.status_code == 400
     assert auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}").json()["status"] == "running"
+
+
+def _ft_body(file_id, **extra):
+    return {"model": BASE, "training_file": file_id, **extra}
+
+
+def test_user_limit_refuses_a_job_over_it_until_one_finishes(_engine, make_file, job_limits):
+    job_limits(user=1)
+    user = _fresh_user(_engine)
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+    with _client_for(_engine, user) as client:
+        first = client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))
+        assert first.status_code == 200, first.text
+
+        over = client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))
+        assert over.status_code == 429
+        assert over.json()["detail"].startswith("limit: you already have 1 unfinished")
+        assert "cancel one" in over.json()["detail"]
+
+        client.post(f"/v1/fine_tuning/jobs/{first.json()['id']}/cancel")
+        again = client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))
+        assert again.status_code == 200, again.text
+
+
+def test_org_limit_counts_every_members_jobs(_engine, make_file, job_limits):
+    """The org limit is shared: a second member submitting under the same org
+    is refused, while their own org still has room."""
+    job_limits(org=1)
+    owner, member = _fresh_user(_engine), _fresh_user(_engine)
+    shared_org, member_org = _own_org_id(_engine, owner), _own_org_id(_engine, member)
+    db = sessionmaker(bind=_engine)()
+    db.add(OrganizationMembership(user_id=member.id, org_id=shared_org, role="admin"))
+    db.commit()
+    db.close()
+    owner_file = make_file(_jsonl([_example() for _ in range(12)]), user_id=owner.id)
+    member_file = make_file(_jsonl([_example() for _ in range(12)]), user_id=member.id)
+
+    with _client_for(_engine, owner) as client:
+        assert client.post("/v1/fine_tuning/jobs", json=_ft_body(owner_file)).status_code == 200
+    with _client_for(_engine, member) as client:
+        over = client.post("/v1/fine_tuning/jobs",
+                           json=_ft_body(member_file, organization_id=shared_org))
+        assert over.status_code == 429
+        assert f"organization '{shared_org}' already has 1 unfinished" in over.json()["detail"]
+        ok = client.post("/v1/fine_tuning/jobs",
+                         json=_ft_body(member_file, organization_id=member_org))
+        assert ok.status_code == 200, ok.text
+
+
+def test_overrunning_job_fails_and_its_runner_is_told_to_stop(
+        _engine, auth_client, worker_client, good_file):
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    from sweeper import fail_overrunning_finetune_jobs
+    job = _claim(auth_client, worker_client, good_file)
+    job_id = job["job_id"]
+
+    db = sessionmaker(bind=_engine)()
+    fail_overrunning_finetune_jobs(db)                  # just started: inside the limit
+    assert auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()["status"] == "running"
+    assert fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60) >= 1
+    db.close()
+
+    done = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert done["status"] == "failed"
+    assert done["error"]["code"] == "time_limit_exceeded"
+    assert "8-hour" in done["error"]["message"]
+    res = worker_client.post("/workers/finetune-progress", json={
+        "job_id": job_id, "worker_id": worker_client.worker_id,
+        "current_step": 900, "total_steps": 1000, "current_epoch": 2.7})
+    assert res.json()["stop"] is True                   # the runner stops the engine
+    assert _upload(worker_client, job_id, _adapter_zip()).status_code == 409
+
+
+def _beat(worker_client, job_id):
+    return worker_client.post(f"/workers/{worker_client.worker_id}/heartbeat", json={
+        "activity": "busy", "current_job_id": job_id,
+        "vram_total_gb": 48.0, "vram_available_gb": 40.0}).json()
+
+
+def test_heartbeat_tells_the_runner_to_stop_an_ended_job(_engine, auth_client, worker_client, good_file):
+    """A run hung between logged steps sends no progress report, so the
+    heartbeat must carry the stop: after the time limit, and after a cancel."""
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    from sweeper import fail_overrunning_finetune_jobs
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+    assert _beat(worker_client, job_id)["stop"] is False     # still running
+    assert _beat(worker_client, None)["stop"] is False       # idle beat
+    assert _beat(worker_client, "batch_not_a_job")["stop"] is False
+
+    db = sessionmaker(bind=_engine)()
+    fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60)
+    db.close()
+    assert _beat(worker_client, job_id)["stop"] is True
+
+    cancelled = _claim(auth_client, worker_client, good_file)["job_id"]
+    auth_client.post(f"/v1/fine_tuning/jobs/{cancelled}/cancel")
+    assert _beat(worker_client, cancelled)["stop"] is True
 
 
 def test_cancel_running_job_tells_worker_to_stop(auth_client, worker_client, good_file):

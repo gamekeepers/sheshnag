@@ -39,6 +39,25 @@ def can_transition(current: str, target: str) -> bool:
     return target in VALID_TRANSITIONS.get(current, [])
 
 
+# ─── Limits: who runs jobs, and how much ───────────────────────────────────
+
+# A job holds the GPU for hours, and the card is shared. Statuses that
+# count against a limit: everything not finished, since a queued job is
+# one the GPU will run.
+ACTIVE_STATUSES = ("validating_files", "queued", "running")
+
+# Active jobs one user may hold, and one org across all its members. A create
+# over either is refused with 429; cancelling or finishing a job frees a slot.
+# Constants for now: GPU-minute accounting comes later.
+MAX_ACTIVE_JOBS_PER_USER = 2
+MAX_ACTIVE_JOBS_PER_ORG = 4
+
+# A running job older than this fails with `time_limit_exceeded`, and its
+# runner is told to stop at its next progress report, as for a cancel. Long
+# enough for any job the limits above allow on the menu's bases.
+MAX_TRAINING_SECONDS = 8 * 3600
+
+
 # ─── Training method & engine ──────────────────────────────────────────────
 
 # Only SFT today. DPO/ORPO are confirmed available in the chosen engine
