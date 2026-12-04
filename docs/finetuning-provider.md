@@ -41,8 +41,10 @@ Docker, streams progress back, uploads the adapter, and waits again.
   organisation's datasets never reach your machine.
 - It never accepts inbound connections, and it runs no command the operator
   chooses: only the pinned training image, with the generated config.
-- It runs as your user, not root. It needs to be in the `docker` group,
-  which on most machines is root-equivalent: use an account meant for it.
+- It runs as your user, not root. `docker` must work for that user without
+  sudo. Rootless Docker does that with no group. Otherwise the user must be
+  in the `docker` group, which on most machines is root-equivalent: use an
+  account meant for it.
 
 ---
 
@@ -51,7 +53,7 @@ Docker, streams progress back, uploads the adapter, and waits again.
 | You need | Notes |
 |---|---|
 | **Linux with an NVIDIA GPU** | The runner reads the GPU through `nvidia-smi`. Other vendors are not supported for training. |
-| **Docker and the NVIDIA Container Toolkit, with CDI** | Runs use `--device nvidia.com/gpu=all`, which needs the CDI spec: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`. Your user must be in the `docker` group. |
+| **Docker and the NVIDIA Container Toolkit, with CDI** | Runs use `--device nvidia.com/gpu=all`, which needs the CDI spec: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`. `docker info` must work as your user: rootless Docker, or membership of the `docker` group. |
 | **Python 3.10+** | For the runner itself; training happens inside the image. |
 | **The platform URL** | From whoever runs the deployment. |
 | **A worker key** (`gk-…`) | From the Provider portal's **Worker keys**, in the organisation whose jobs you will train. See [Get your worker key](provider.md#1-get-your-worker-key). |
@@ -135,7 +137,7 @@ worker, not the user's job:
 | code | Usually means |
 |---|---|
 | `gpu_out_of_memory` | Something else took VRAM after the job was claimed. Raise `--min-free-vram-gb`. |
-| `engine_not_started` | Docker is missing, not running, or your user is not in the `docker` group, or the CDI spec is missing. |
+| `engine_not_started` | Docker is missing or not running, `docker` doesn't work for your user, or the CDI spec is missing. |
 | `worker_disk_full` | The work directory or the HF cache filled the disk. |
 | `network_error` | The connection dropped while the base model was downloading. Warm the HF cache. |
 | `base_model_unavailable` | Hugging Face refused the base model: the repository is gated, or gone. Set `HF_TOKEN` in `~/.forge-runner/env` for a gated one, or ask the deployment's admin. |
