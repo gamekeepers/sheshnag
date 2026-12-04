@@ -32,14 +32,19 @@ class BackendClient:
         return res.json()["worker_id"]
 
     def heartbeat(self, worker_id: str, *, busy: bool, job_id: Optional[str],
-                  vram_total_gb: float, vram_free_gb: Optional[float]) -> None:
+                  vram_total_gb: float, vram_free_gb: Optional[float]) -> bool:
+        """Report liveness. Returns True if the backend says the job this
+        runner is on has ended (cancelled, or failed past its time limit)."""
         try:
-            self._http.post(f"/workers/{worker_id}/heartbeat", json={
+            res = self._http.post(f"/workers/{worker_id}/heartbeat", json={
                 "activity": "busy" if busy else "idle", "current_job_id": job_id,
                 "vram_total_gb": vram_total_gb, "vram_available_gb": vram_free_gb,
-            }).raise_for_status()
-        except httpx.HTTPError as exc:
+            })
+            res.raise_for_status()
+            return bool(res.json().get("stop"))
+        except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Heartbeat failed (will retry): %s", exc)
+            return False
 
     def poll(self, worker_id: str) -> Optional[dict]:
         res = self._http.post("/workers/finetune-poll", json={"worker_id": worker_id})

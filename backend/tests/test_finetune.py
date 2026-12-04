@@ -666,6 +666,33 @@ def test_overrunning_job_fails_and_its_runner_is_told_to_stop(
     assert _upload(worker_client, job_id, _adapter_zip()).status_code == 409
 
 
+def _beat(worker_client, job_id):
+    return worker_client.post(f"/workers/{worker_client.worker_id}/heartbeat", json={
+        "activity": "busy", "current_job_id": job_id,
+        "vram_total_gb": 48.0, "vram_available_gb": 40.0}).json()
+
+
+def test_heartbeat_tells_the_runner_to_stop_an_ended_job(_engine, auth_client, worker_client, good_file):
+    """A run hung between logged steps sends no progress report, so the
+    heartbeat must carry the stop: after the time limit, and after a cancel."""
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    from sweeper import fail_overrunning_finetune_jobs
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+    assert _beat(worker_client, job_id)["stop"] is False     # still running
+    assert _beat(worker_client, None)["stop"] is False       # idle beat
+    assert _beat(worker_client, "batch_not_a_job")["stop"] is False
+
+    db = sessionmaker(bind=_engine)()
+    fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60)
+    db.close()
+    assert _beat(worker_client, job_id)["stop"] is True
+
+    cancelled = _claim(auth_client, worker_client, good_file)["job_id"]
+    auth_client.post(f"/v1/fine_tuning/jobs/{cancelled}/cancel")
+    assert _beat(worker_client, cancelled)["stop"] is True
+
+
 def test_cancel_running_job_tells_worker_to_stop(auth_client, worker_client, good_file):
     job = _claim(auth_client, worker_client, good_file)
     auth_client.post(f"/v1/fine_tuning/jobs/{job['job_id']}/cancel")

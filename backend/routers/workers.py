@@ -376,7 +376,29 @@ def worker_heartbeat(
                 )
 
     db.commit()
-    return {"status": "ok", "worker_id": worker_id}
+    return {"status": "ok", "worker_id": worker_id,
+            "stop": _finetune_job_should_stop(db, worker_id, req.current_job_id)}
+
+
+def _finetune_job_should_stop(db: Session, worker_id: str, job_id: Optional[str]) -> bool:
+    """True when the finetune job this worker says it is running has been
+    cancelled or failed (e.g. past the training-time limit) while still
+    assigned to it.
+
+    Progress reports carry the same answer, but only arrive when the trainer
+    logs a step: a run hung between steps would hold the GPU after its job
+    ended. The heartbeat arrives every 30 s regardless. A batch daemon's job
+    id names no finetune job, so this is False for it.
+    """
+    if not job_id:
+        return False
+    row = (
+        db.query(FinetuneJob.status)
+        .join(FinetuneJobAssignment, FinetuneJobAssignment.job_id == FinetuneJob.id)
+        .filter(FinetuneJob.id == job_id, FinetuneJobAssignment.worker_id == worker_id)
+        .first()
+    )
+    return row is not None and row.status != "running"
 
 
 # ─── Job Polling & Results ─────────────────────────────────
