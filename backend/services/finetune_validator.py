@@ -173,14 +173,16 @@ def _check_wrong_format(entry: dict, line: int, result: ValidationResult) -> boo
 
 def _check_tools(entry: dict, line: int, result: ValidationResult) -> Optional[set]:
     """Validate the optional top-level "tools" array. Returns the declared
-    function names (empty if there is no "tools"), or None if it is invalid."""
-    if "tools" not in entry:
+    function names (empty if there is no "tools"), or None if it is invalid.
+    A null or empty "tools" declares nothing; OpenAI exports write either on
+    lines that call no tool."""
+    tools = entry.get("tools")
+    if tools is None or tools == []:
         return set()
-    tools = entry["tools"]
     if not isinstance(tools, list) or not tools:
         result.add("invalid_tools", line, "tools", '"tools" is not a non-empty array',
                    f'"tools" lists the functions the model may call, e.g. [{_TOOL_EXAMPLE}]; '
-                   "remove it if this example calls none")
+                   "remove it, or set it to [], if this example calls none")
         return None
     names, ok = set(), True
     for k, tool in enumerate(tools):
@@ -230,8 +232,8 @@ def _check_tool_calls(msg: dict, where: str, declared: Optional[set], line: int,
         result.add("text_with_tool_calls", line, f"{where}.content",
                    f"{where} has both text content and tool_calls",
                    "set content to null on a turn that calls tools; the training engine "
-                   "cannot learn text and a tool call in the same turn yet. Put the text in "
-                   "the assistant turn after the tool results instead")
+                   "cannot learn text and a tool call in the same turn. Put the text in "
+                   "the assistant turn after the tool results")
     ids = {}
     for j, call in enumerate(calls):
         cw = f"{where}.tool_calls[{j}]"
@@ -311,7 +313,7 @@ def _check_messages(entry: dict, line: int, result: ValidationResult) -> Optiona
                    "reply the model should learn to produce")
         return None
 
-    uses_tools = "tools" in entry
+    uses_tools = entry.get("tools") not in (None, [])
     pending: dict = {}        # calls from the last tool-calling turn not yet answered
     prev = None               # "tool_call" | "tool" | role of the previous turn
     for i, msg in enumerate(messages):
@@ -459,13 +461,10 @@ def _count_example_tokens(messages: list, tools: list, count_tokens: TokenCounte
 # ─── The pure validator ────────────────────────────────────────────────────
 
 def validate_dataset(filepath: str, count_tokens: TokenCounter, *,
-                     min_examples: int = MIN_EXAMPLES,
-                     tools_unsupported: Optional[str] = None) -> ValidationResult:
+                     min_examples: int = MIN_EXAMPLES) -> ValidationResult:
     """Validate a chat-JSONL file. Never raises on bad input — every problem
-    becomes a ValidationError with a hint.
-
-    `tools_unsupported`, when set, is the hint for a dataset that uses tool
-    calling on a base whose chat template has no tool-call format."""
+    becomes a ValidationError with a hint. Whether the job's base can train
+    tool calling is judged by validate_finetune_job, from first_tool_line."""
     result = ValidationResult()
 
     try:
@@ -541,11 +540,6 @@ def validate_dataset(filepath: str, count_tokens: TokenCounter, *,
             result.token_lengths.append(_count_example_tokens(messages, tools, count_tokens))
             if tools or any(m.get("tool_calls") or m.get("role") == "tool" for m in messages):
                 result.n_tool_examples += 1
-
-    if tools_unsupported and result.first_tool_line is not None:
-        result.add("tools_unsupported_base", result.first_tool_line, None,
-                   "this dataset uses tool calling, which the job's base model cannot be "
-                   "trained on", tools_unsupported)
 
     if result.n_lines == 0:
         result.add("empty_file", None, None, "file contains no examples",
@@ -626,7 +620,6 @@ def validate_finetune_job(job_id: str, session_factory=None, token_counter_loade
             return False
 
         count_tokens, method = token_counter_loader(job.base_source_ref, job.base_source_revision)
-        tools_unsupported = _tools_unsupported_hint(db, job)
 
         for param, file_id in (("training_file", job.training_file_id),
                                ("validation_file", job.validation_file_id)):
@@ -634,8 +627,13 @@ def validate_finetune_job(job_id: str, session_factory=None, token_counter_loade
                 continue
             f = db.query(FileModel).filter(FileModel.id == file_id).first()
             result = validate_dataset(f.filepath if f else "", count_tokens,
-                                      min_examples=MIN_EXAMPLES if param == "training_file" else 1,
-                                      tools_unsupported=tools_unsupported)
+                                      min_examples=MIN_EXAMPLES if param == "training_file" else 1)
+            if result.first_tool_line is not None:
+                hint = _tools_unsupported_hint(db, job)
+                if hint:
+                    result.add("tools_unsupported_base", result.first_tool_line, None,
+                               "this dataset uses tool calling, which the job's base model "
+                               "cannot be trained on", hint)
             if not result.valid:
                 job.error = json.dumps({
                     "code": f"invalid_{param}",

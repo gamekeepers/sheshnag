@@ -165,6 +165,8 @@ Lines may use OpenAI's tool-calling chat format, the shape
 
 Rules, each refused with the line and a fix:
 
+- `tools`, when present, is a non-empty array; `null` or `[]` declares no
+  tools and the line is plain chat;
 - every called function is declared in that line's `tools`;
 - `arguments` is a string that parses to a JSON object (`"{}"` for none);
 - every call has an `id`, and each is answered exactly once by a `tool` turn
@@ -182,9 +184,8 @@ the tool schemas (plus about 80 tokens of tool prompt), each call as rendered,
 and the results; `n_tool_examples` counts the lines that use tools.
 
 forge-runner converts each line to LLaMA-Factory's `sharegpt` layout
-(`function_call` / `tool` turns and a `tools` column) rather than using its
-`openai` formatting, which appends "detailed thinking off" to system prompts
-and double-encodes `arguments`. On `qwen` the result is Qwen2.5's native
+(`function_call` / `tool` turns and a `tools` column), parsing each call's
+`arguments` string into an object so it is encoded once. On `qwen` the result is Qwen2.5's native
 `<tool_call>{"name": …, "arguments": {…}}</tool_call>` text, the format
 vLLM's `hermes` tool parser reads.
 

@@ -2,11 +2,11 @@
 
 The platform takes OpenAI's chat format, including tool calling: a "tools"
 array, assistant turns with "tool_calls" (content null), and "tool" turns
-answering them. LLaMA-Factory 0.9.5 has its own `openai` formatting, but it
-is not safe to use: it appends "detailed thinking off" to every system
-prompt, and it json.dumps the OpenAI `arguments` *string* a second time, so
-the model would learn double-encoded arguments. So forge-runner converts
-each line itself into plain role/content turns:
+answering them. Each line becomes plain role/content turns, with `arguments`
+parsed from its JSON string into an object before rendering; rendered as a
+string it is encoded twice and the model learns escaped JSON. The engine's
+`openai` formatting also appends "detailed thinking off" to every system
+prompt, so a dataset sent to it unconverted trains on text nobody wrote.
 
     assistant + tool_calls  -> {"role": "function_call",
                                 "content": '[{"name": ..., "arguments": {...}}]'}
@@ -19,8 +19,8 @@ an example that doesn't; parallel tool results are therefore merged into
 one observation, joined the way Qwen's template separates <tool_response>s.
 
 The backend validator has already checked every line; a line this module
-cannot convert means the file did not come through it (run-local) and the
-job is refused rather than trained on partial data.
+cannot convert means the file did not come through it (run-local). The job
+is refused: training on the lines that did convert would silently drop data.
 """
 import json
 from pathlib import Path
@@ -43,8 +43,8 @@ def convert_example(example: dict) -> dict:
     # Parallel results may arrive in any order of the pending call ids (the
     # validator allows it), and the merged observation keeps no ids, so the
     # results are buffered by tool_call_id and emitted in the order of the
-    # assistant turn's tool_calls; otherwise Rome's result would be paired
-    # with the Paris call.
+    # assistant turn's tool_calls. Emitted in arrival order, Rome's result
+    # trains against the Paris call.
     turns, tool_results, call_ids = [], {}, []
 
     def flush_tools():
@@ -85,17 +85,22 @@ def convert_example(example: dict) -> dict:
     return {"messages": turns, "tools": json.dumps(tools, ensure_ascii=False) if tools else ""}
 
 
-def convert_file(src: Path, dst: Path) -> int:
-    """Convert a chat-JSONL file; returns the number of examples written."""
+def convert_file(src: Path, dst: Path, label: str = "training file") -> int:
+    """Convert a chat-JSONL file; returns the number of examples written.
+    `label` ("training file", "validation file") names the file in errors."""
     n = 0
     with open(src, encoding="utf-8-sig") as fin, open(dst, "w", encoding="utf-8") as fout:
-        for line_no, line in enumerate(fin, start=1):
-            if not line.strip():
-                continue
-            try:
-                row = convert_example(json.loads(line))
-            except (json.JSONDecodeError, InvalidDataset, KeyError, TypeError, AttributeError) as exc:
-                raise InvalidDataset(f"line {line_no}: cannot convert for training ({exc})") from None
-            fout.write(json.dumps(row, ensure_ascii=False) + "\n")
-            n += 1
+        try:
+            for line_no, line in enumerate(fin, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    row = convert_example(json.loads(line))
+                except (json.JSONDecodeError, InvalidDataset, KeyError, TypeError, AttributeError) as exc:
+                    raise InvalidDataset(
+                        f"{label}, line {line_no}: cannot convert for training ({exc})") from None
+                fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+                n += 1
+        except UnicodeDecodeError:
+            raise InvalidDataset(f"{label} is not valid UTF-8; re-save it as UTF-8") from None
     return n

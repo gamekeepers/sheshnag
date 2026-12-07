@@ -63,7 +63,7 @@ engine instead of the docker image.
 |---|---|---|
 | `gpu_out_of_memory` | yes | shared GPU had too little free VRAM |
 | `runner_config_rejected` | no | the engine rejected a generated key (a runner bug) |
-| `invalid_dataset` | no | a line could not be converted (only possible with `run-local`, which skips the backend's validator) |
+| `invalid_dataset` | no | a line could not be converted, or the file is not UTF-8 (only possible with `run-local`, which skips the backend's validator); the error names the training or validation file |
 | `no_trainable_examples` | no | nothing survived the chat template / cutoff |
 | `base_revision_missing`, `base_model_unavailable` | no | catalogue pin or HF access |
 | `network_error`, `worker_disk_full`, `engine_not_started`, `engine_killed` | yes | the worker, not the job |

@@ -510,7 +510,7 @@ def test_tool_tokens_include_schemas_and_arguments(tmp_path):
      "misplaced_tool", "right after the assistant turn"),
     (lambda e: e["messages"][1].update(content="Let me check."), "text_with_tool_calls", "content to null"),
     (lambda e: _call(e).pop("id"), "missing_tool_call_id", "give every call an id"),
-    (lambda e: e.update(tools=[]), "invalid_tools", "remove it if this example calls none"),
+    (lambda e: e.update(tools={}), "invalid_tools", "set it to [], if this example calls none"),
     (lambda e: e["tools"].append(e["tools"][0]), "duplicate_tool", "declare each function once"),
     (lambda e: e["messages"][0].update(tool_calls=[]), "unknown_fields", "only assistant turns"),
     (lambda e: e["messages"][2].update(role="function"), "invalid_role", 'change "function" to "tool"'),
@@ -596,6 +596,30 @@ def test_tool_hint_names_no_base_when_the_owner_is_gone(db_session):
         db_session.delete(private)
         db_session.delete(other)
         db_session.commit()
+
+
+@pytest.mark.parametrize("tools", [None, []])
+def test_null_or_empty_tools_is_plain_chat(tmp_path, tools):
+    """OpenAI exports write "tools": null or [] on lines that call no tool."""
+    path = tmp_path / "d.jsonl"
+    path.write_text(_jsonl([{**_example(), "tools": tools}] * 12), encoding="utf-8")
+    result = validate_dataset(str(path), _ws_count)
+    assert result.valid, result.errors
+    assert result.first_tool_line is None and result.n_tool_examples == 0
+
+
+def test_plain_chat_on_a_toolless_base_skips_the_tool_hint(auth_client, make_file, monkeypatch):
+    """The hint costs an owner lookup and a catalogue query; a dataset that
+    uses no tools never needs it."""
+    import services.finetune_validator as fv
+
+    def must_not_run(db, job):
+        raise AssertionError("tool hint computed for a dataset without tools")
+    monkeypatch.setattr(fv, "_tools_unsupported_hint", must_not_run)
+    file_id = make_file(_jsonl([{**_example(), "tools": []}] * 12))
+    job_id = _create(auth_client, file_id, model="tinyllama-1-1b-chat-hf").json()["id"]
+    job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert job["status"] != "failed", job["error"]
 
 
 def test_tool_check_reads_the_template_pinned_on_the_job(

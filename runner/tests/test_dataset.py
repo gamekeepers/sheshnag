@@ -4,6 +4,7 @@ The rendered result was also checked against LLaMA-Factory 0.9.5's own
 SharegptDatasetConverter and qwen formatters (#194): the converted example
 below renders as Qwen2.5's native <tool_call> / <tool_response> text.
 """
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -139,3 +140,43 @@ def test_unconvertible_dataset_fails_without_starting_the_engine(tmp_path):
     result = run_job(_job(), client, Exploding(), tmp_path, "w")
     assert result.status == "failed"
     assert client.failures[0]["code"] == "invalid_dataset" and client.failures[0]["retryable"] is False
+
+
+def test_convert_file_names_the_file_in_its_error(tmp_path):
+    src = tmp_path / "in.jsonl"
+    src.write_text('{"messages": "not a list"}\n', encoding="utf-8")
+    with pytest.raises(InvalidDataset, match="validation file, line 1"):
+        convert_file(src, tmp_path / "out.jsonl", "validation file")
+
+
+def test_a_bad_validation_file_is_named_in_the_failure(tmp_path):
+    class Files(_Client):
+        def download(self, path, dest):
+            bad = "validation" in dest.name
+            dest.write_text('{"messages": "not a list"}\n' if bad else json.dumps(TOOL_EXAMPLE) + "\n",
+                            encoding="utf-8")
+    job = dataclasses.replace(_job(), validation_file_id="file-val")
+    client = Files("")
+    result = run_job(job, client, None, tmp_path, "w")
+    assert result.status == "failed" and "validation file, line 1" in result.detail
+
+
+def test_non_utf8_file_is_invalid_not_retryable(tmp_path):
+    class Latin1(_Client):
+        def download(self, path, dest):
+            dest.write_bytes(json.dumps(TOOL_EXAMPLE).encode() + b"\n\xff\xfe\n")
+    client = Latin1("")
+    result = run_job(_job(), client, None, tmp_path, "w")
+    assert client.failures[0]["code"] == "invalid_dataset" and client.failures[0]["retryable"] is False
+    assert "not valid UTF-8" in result.detail
+
+
+def test_disk_full_while_converting_reports_worker_disk_full(tmp_path, monkeypatch):
+    import errno
+
+    def full(*a, **k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(dataset, "convert_file", full)
+    client = _Client(json.dumps(TOOL_EXAMPLE) + "\n")
+    run_job(_job(), client, None, tmp_path, "w")
+    assert client.failures[0]["code"] == "worker_disk_full" and client.failures[0]["retryable"] is True
