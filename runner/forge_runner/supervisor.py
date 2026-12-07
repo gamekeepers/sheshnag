@@ -1,6 +1,6 @@
 """Run one job end to end: data in, engine supervised, adapter or failure out.
 
-    download dataset(s) -> write config -> start engine
+    download dataset(s) -> convert to the engine's layout -> write config -> start engine
       -> every few seconds: forward new trainer_log.jsonl lines as progress,
          heartbeat, stop the engine if the backend says the job was cancelled
       -> exit 0: zip the adapter and upload it
@@ -9,6 +9,7 @@
 Training is never restarted from here. A failure is reported once, with
 `retryable` saying whether running it again could help; the backend decides.
 """
+import errno
 import logging
 import time
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from typing import Callable, Optional
 
 import httpx
 
-from forge_runner import artifact, config
+from forge_runner import artifact, config, dataset
 from forge_runner.errors import classify
 from forge_runner.job import Job
 from forge_runner.progress import TrainerLogTail, to_progress
@@ -37,21 +38,41 @@ def run_job(job: Job, client, engine, work_root: Path, worker_id: str, *,
     workdir = (work_root / job.job_id).resolve()
     (workdir / "data").mkdir(parents=True, exist_ok=True)
 
+    data = workdir / "data"
+    has_validation = bool(job.validation_file_id)
+    files = [("training file", job.dataset_path, "train")]
+    if has_validation:
+        files.append(("validation file", f"/v1/files/{job.validation_file_id}/content", "validation"))
+
     try:
-        client.download(job.dataset_path, workdir / "data" / "train.jsonl")
-        has_validation = bool(job.validation_file_id)
-        if has_validation:
-            client.download(f"/v1/files/{job.validation_file_id}/content",
-                            workdir / "data" / "validation.jsonl")
+        for _label, remote, stem in files:
+            client.download(remote, data / f"{stem}.source.jsonl")
+    except Exception as exc:  # network, auth, missing file
+        message = f"forge-runner could not fetch the job's data: {exc}"
+        client.report_failure(job.job_id, worker_id, error=message,
+                              code="dataset_download_failed", retryable=True)
+        return RunResult("failed", message)
+
+    try:
+        # Convert to the engine's layout (dataset.py).
+        for label, _remote, stem in files:
+            dataset.convert_file(data / f"{stem}.source.jsonl", data / f"{stem}.jsonl", label)
         config_path = config.write(job, workdir, has_validation=has_validation)
     except config.UnsupportedJob as exc:
         client.report_failure(job.job_id, worker_id, error=str(exc),
                               code="unsupported_job", retryable=False)
         return RunResult("failed", str(exc))
-    except Exception as exc:  # download failed: network, auth, missing file
-        message = f"forge-runner could not fetch the job's data: {exc}"
+    except dataset.InvalidDataset as exc:
+        message = f"The dataset cannot be trained on: {exc}"
         client.report_failure(job.job_id, worker_id, error=message,
-                              code="dataset_download_failed", retryable=True)
+                              code="invalid_dataset", retryable=False)
+        return RunResult("failed", message)
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            raise
+        message = f"The worker ran out of disk space preparing the dataset: {exc}"
+        client.report_failure(job.job_id, worker_id, error=message,
+                              code="worker_disk_full", retryable=True)
         return RunResult("failed", message)
 
     log_path = workdir / "engine.log"
