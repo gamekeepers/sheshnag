@@ -26,6 +26,7 @@ use the API.
 |---|---|
 | **The deployment's URL** | e.g. `https://sheshnag.example.edu`. From whoever runs it. |
 | **A personal API key** | Dashboard → **API Keys** → create one. The raw `gk-…` value is shown **once**. |
+| **Membership of an organization** | A job runs under one of your orgs, and only that org's training workers can claim it. With no org the job is refused (400); with several, name one in `organization_id`. |
 | **A trainable base model** | Today `qwen2-5-0-5b-instruct-hf` (Qwen2.5-0.5B-Instruct) and `tinyllama-1-1b-chat-hf` (TinyLlama-1.1B-Chat). A job on any other model is refused with a 400 that names the trainable ones. |
 | **A chat-JSONL file** | At least 10 examples. See below. |
 
@@ -55,8 +56,11 @@ use:
   `max_seq_length` or shorten them if the end of the answer matters.
 
 Tokens are counted with the base model's own tokenizer at its pinned
-revision, so the counts in the job's `training_file_stats` are exact; the
-`token_count_method` field says so.
+revision. The counts in the job's `training_file_stats` are exact when
+`token_count_method` starts with `tokenizer:`. If the backend can't load the
+tokenizer (offline, a gated repo), they are estimated from the length of the
+text and `token_count_method` is `estimate:chars/4`; the truncation warning
+is then an estimate too.
 
 ### Tool calling
 
@@ -154,20 +158,35 @@ print("created", job["id"], job["status"])
 
 # 3. Follow it: print new events until the job ends.
 seen = set()
+
+def new_events(job_id):
+    """Events not printed yet, oldest first. Pages back with `after` until it
+    reaches one already seen, so a burst of more than 100 is not skipped."""
+    fresh, after = [], None
+    while True:
+        params = {"limit": 100} | ({"after": after} if after else {})
+        page = client.get(f"/v1/fine_tuning/jobs/{job_id}/events",
+                          params=params).raise_for_status().json()
+        for event in page["data"]:              # newest first
+            if event["id"] in seen:
+                return fresh[::-1]
+            fresh.append(event)
+        if not page["has_more"]:
+            return fresh[::-1]
+        after = page["data"][-1]["id"]
+
 while True:
-    job = client.get(f"/v1/fine_tuning/jobs/{job['id']}").json()
-    events = client.get(f"/v1/fine_tuning/jobs/{job['id']}/events", params={"limit": 100}).json()["data"]
-    for event in reversed(events):              # newest first -> print oldest first
-        if event["id"] not in seen:
-            seen.add(event["id"])
-            print(f"  [{event['level']}] {event['message']}")
+    job = client.get(f"/v1/fine_tuning/jobs/{job['id']}").raise_for_status().json()
+    for event in new_events(job["id"]):
+        seen.add(event["id"])
+        print(f"  [{event['level']}] {event['message']}")
     if job["status"] in ("succeeded", "failed", "cancelled"):
         break
     time.sleep(5)
 
 if job["status"] != "succeeded":
-    error = job["error"]
-    sys.exit(f"{job['status']}: {error['code']}: {error['message']}")
+    error = job["error"] or {}                  # a cancelled job has no error
+    sys.exit(f"{job['status']}: {error.get('code', '')}: {error.get('message', '')}".rstrip(": "))
 
 # 4. Download the adapter.
 adapter_file = job["result_files"][0]
@@ -204,7 +223,7 @@ calls:
 | `GET /v1/fine_tuning/jobs?limit=20&after=<id>` | Your jobs, newest first |
 | `GET /v1/fine_tuning/jobs/{id}/events?limit=100` | Validation results, one `metrics` event per logged step (`data` holds `loss`, `learning_rate`, `eval_loss` …), warnings, the outcome. Newest first. |
 | `GET /v1/fine_tuning/jobs/{id}/artifacts` | The adapter's `sha256`, rank, target modules, the pinned base, the engine image, and final metrics |
-| `POST /v1/fine_tuning/jobs/{id}/cancel` | Stops the job; a running engine is stopped within seconds |
+| `POST /v1/fine_tuning/jobs/{id}/cancel` | The job is `cancelled` at once; a running engine stops at its next logged step (every 5 training steps) |
 
 The adapter zip holds `adapter_config.json` and `adapter_model.safetensors`
 (about 35 MB at rank 16 on the 0.5B base).
@@ -281,10 +300,10 @@ Requesting a finetuned model by its `fine_tuned_model` name in
 | `lora.alpha` | 1–512 | 32 |
 | `lora.dropout` | 0 ≤ x < 1 | 0.05 |
 | `lora.target_modules` | `"all-linear"`, or a list from `q_proj k_proj v_proj o_proj gate_proj up_proj down_proj` | `"all-linear"` |
-| `suffix` | lowercase letters, digits, `-`; up to 40 | none |
+| `suffix` | lowercase letters, digits, `-`; up to 40; must start with a letter or digit | none |
 | `seed` | any integer | 42 |
 | `method.type` | `"supervised"` | `"supervised"` |
-| `organization_id` | an org you belong to | your only org; none if you're in several |
+| `organization_id` | an org you belong to | your only org; required if you belong to several |
 
 **Unknown keys are refused (422)**, including typos. A misspelt `lora_rnk`
 would otherwise train at the default rank and report success.
@@ -314,6 +333,7 @@ count.
 | 400 `training_file: file '…' was uploaded with purpose 'batch'` | wrong upload purpose | upload again with `purpose=fine-tune` |
 | 400 / 403 `training_file: file '…' not found` / `you don't own file` | wrong id, or someone else's file | use the id from your own upload |
 | 400 `organization_id: you belong to several organizations …` | you're in more than one org and named none | name the org whose runners should train the job |
+| 400 `organization_id: you belong to no organization, so no runner can claim this job …` | you aren't in any org | join or create an organization first |
 | 400 / 403 `organization_id: …` | org doesn't exist, or you aren't a member | name one of your orgs, or leave it out |
 
 ### The dataset failed validation
@@ -360,6 +380,8 @@ would fail the same way again.
 | `no_trainable_examples` | no | nothing survived the chat template and cutoff; check the last turn is the assistant's and examples fit `max_seq_length` |
 | `invalid_dataset` | no | a line couldn't be converted for training; validate the file again |
 | `runner_lost` | no | the training worker stopped responding for 10 minutes; resubmit. A job is never restarted from step 0 without telling you. |
+| `runner_restarted` | only if no step was logged | the training worker restarted mid-job. Before the first logged step the job is requeued; after it, the progress is lost and the job fails: resubmit. |
+| `runner_stopped` | yes | the worker's owner stopped the training worker during the run; the job goes back in the queue |
 | `unservable_adapter` | no | the adapter wouldn't load on vLLM; a platform bug, report it with the job id |
 | `runner_config_rejected`, `unsupported_job`, `base_revision_missing`, `base_model_unavailable` | no | a platform or catalogue problem; report it with the job id |
 | `network_error`, `worker_disk_full`, `engine_not_started`, `engine_killed`, `dataset_download_failed`, `adapter_missing`, `adapter_upload_failed`, `runner_error`, `training_failed` | yes | a worker problem; if the job fails after 3 attempts, report it with the job id |
