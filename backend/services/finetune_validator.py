@@ -323,7 +323,8 @@ def _check_messages(entry: dict, line: int, result: ValidationResult) -> Optiona
             continue
 
         role = msg.get("role")
-        allowed = MESSAGE_KEYS.get(role, _DEFAULT_MESSAGE_KEYS)
+        allowed = (MESSAGE_KEYS.get(role, _DEFAULT_MESSAGE_KEYS)
+                   if isinstance(role, str) else _DEFAULT_MESSAGE_KEYS)
         # An unknown role is the root cause; don't also flag fields that
         # would be fine on the role it should have been.
         extra = sorted(set(msg) - allowed) if role in VALID_ROLES else []
