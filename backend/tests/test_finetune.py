@@ -576,6 +576,28 @@ def test_tool_hint_names_no_other_orgs_private_base(auth_client, make_file, db_s
         db_session.commit()
 
 
+def test_tool_hint_names_no_base_when_the_owner_is_gone(db_session):
+    """A user deleted between job creation and validation leaves no owner to
+    scope by; the hint must not fall back to every org's catalogue."""
+    from types import SimpleNamespace
+    from models import Organization
+    from services.finetune_validator import _tools_unsupported_hint
+    other = Organization(name="Tool base owner, ownerless case")
+    db_session.add(other)
+    db_session.flush()
+    private = _private_base(db_session, other.id, template="qwen")
+    job = SimpleNamespace(chat_template="zephyr", user_id="user-that-was-deleted",
+                          base_model_id="tinyllama-1-1b-chat-hf")
+    try:
+        hint = _tools_unsupported_hint(db_session, job)
+        assert private.id not in hint and BASE not in hint
+        assert "supports tool calls" in hint
+    finally:
+        db_session.delete(private)
+        db_session.delete(other)
+        db_session.commit()
+
+
 def test_tool_check_reads_the_template_pinned_on_the_job(
         auth_client, make_file, db_session, monkeypatch):
     """Tools are judged against the template the job will train with, not the

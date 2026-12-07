@@ -40,20 +40,34 @@ def convert_example(example: dict) -> dict:
     if not isinstance(messages, list):
         raise InvalidDataset('no "messages" array')
 
-    turns, tool_results = [], []
+    # Parallel results may arrive in any order of the pending call ids (the
+    # validator allows it), and the merged observation keeps no ids, so the
+    # results are buffered by tool_call_id and emitted in the order of the
+    # assistant turn's tool_calls; otherwise Rome's result would be paired
+    # with the Paris call.
+    turns, tool_results, call_ids = [], {}, []
 
     def flush_tools():
-        if tool_results:
-            turns.append({"role": "tool", "content": TOOL_RESPONSE_JOIN.join(tool_results)})
-            tool_results.clear()
+        if not tool_results:
+            return
+        order = [i for i in call_ids if i in tool_results]
+        if len(order) != len(tool_results):
+            raise InvalidDataset("a tool result answers no call of the assistant turn before it")
+        turns.append({"role": "tool",
+                      "content": TOOL_RESPONSE_JOIN.join(tool_results[i] for i in order)})
+        tool_results.clear()
 
     for msg in messages:
         role = msg.get("role")
         if role == "tool":
-            tool_results.append(msg.get("content") or "")
+            call_id = msg.get("tool_call_id")
+            if call_id in tool_results:
+                raise InvalidDataset(f"two tool results answer call {call_id!r}")
+            tool_results[call_id] = msg.get("content") or ""
             continue
         flush_tools()
         if role == "assistant" and msg.get("tool_calls"):
+            call_ids = [call.get("id") for call in msg["tool_calls"]]
             calls = []
             for call in msg["tool_calls"]:
                 fn = call["function"]

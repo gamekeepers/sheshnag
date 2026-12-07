@@ -52,6 +52,28 @@ def test_tool_calls_become_function_and_observation_turns():
     assert json.loads(row["tools"]) == TOOLS
 
 
+def test_out_of_order_parallel_results_follow_the_call_order():
+    """Calls [c1 Paris, c2 Rome] answered as [c2, c1]: the merged observation
+    keeps no ids, so it must list Paris's result first, as the calls do."""
+    swapped = json.loads(json.dumps(TOOL_EXAMPLE))
+    msgs = swapped["messages"]
+    msgs[3], msgs[4] = msgs[4], msgs[3]
+    assert [m.get("tool_call_id") for m in msgs[3:5]] == ["c2", "c1"]
+    row = convert_example(swapped)
+    assert row == convert_example(TOOL_EXAMPLE)
+    assert row["messages"][3]["content"] == '{"temp_c": 18}' + TOOL_RESPONSE_JOIN + '{"temp_c": 24}'
+
+
+@pytest.mark.parametrize("call_id", ["c9", "c1"])
+def test_a_result_that_answers_no_pending_call_is_refused(call_id):
+    """An unknown id, or a second answer to the same call: the file did not
+    come through the backend validator, so refuse instead of guessing."""
+    bad = json.loads(json.dumps(TOOL_EXAMPLE))
+    bad["messages"][4]["tool_call_id"] = call_id
+    with pytest.raises(InvalidDataset):
+        convert_example(bad)
+
+
 def test_bad_arguments_are_refused_with_the_line(tmp_path):
     src = tmp_path / "in.jsonl"
     bad = json.loads(json.dumps(TOOL_EXAMPLE))

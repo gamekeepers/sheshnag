@@ -599,16 +599,18 @@ def _tools_unsupported_hint(db, job) -> Optional[str]:
     Reads the template pinned on the job, the one it will train with, not the
     catalogue's current value. Names only bases the job's owner can see, by
     the rule /v1/models applies, so the hint leaks no other org's private ids.
+    If the owner row is gone (user deleted after creating the job), no base is
+    named: trainable_base_entries(db, None) would scope to every org.
     """
     template = job.chat_template
     if template in TOOL_CALLING_TEMPLATES:
         return None
     owner = db.query(User).filter(User.id == job.user_id).first()
     able = sorted(e.id for e in trainable_base_entries(db, owner)
-                  if e.chat_template in TOOL_CALLING_TEMPLATES)
-    base_model_id = job.base_model_id
-    return (f"'{base_model_id}' uses the '{template}' chat template, which has no tool-call "
-            f"format; submit the job on one of {able or 'no base yet'}, or remove the "
+                  if e.chat_template in TOOL_CALLING_TEMPLATES) if owner else []
+    choice = f"one of {able}" if able else "a base whose chat template supports tool calls"
+    return (f"'{job.base_model_id}' uses the '{template}' chat template, which has no tool-call "
+            f"format; submit the job on {choice}, or remove the "
             "tools, tool_calls and tool turns from the dataset")
 
 
