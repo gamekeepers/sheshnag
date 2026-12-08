@@ -11,8 +11,14 @@ the URL and ids replaced.*
 You upload a chat dataset, submit a job with your API key, follow its
 progress, and get back a LoRA adapter that has already been checked to load
 on vLLM. The request shapes follow OpenAI's fine-tuning API, with the
-differences listed under [Limits](#limits). There is no dashboard view for
-finetuning yet; this page is the whole user surface.
+differences listed under [Limits](#limits).
+
+**Prefer clicking?** The dashboard has a **Finetune** tab that does the same
+without code: **+ New finetuning job** (pick a base model, upload a `.jsonl`
+or reuse one, set the hyperparameters), a job list that refreshes while jobs
+run, each job's events, **Cancel job**, and **Download adapter** once it has
+succeeded. A file that fails validation shows the same per-line problems and
+fixes as the API. This page covers the API, which the tab calls.
 
 The contract behind it (statuses, tables, the worker protocol) is in the
 [finetuning contract](reference/finetune-contract.md). You don't need it to
