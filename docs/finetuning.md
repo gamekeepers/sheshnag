@@ -312,6 +312,13 @@ Ranks stop at 64 because serving starts vLLM with `--max-lora-rank 64`, and a
 larger adapter stops the whole server from starting, not just itself. The
 target modules are the ones verified to serve.
 
+**How many jobs, and for how long.** The GPU is shared and a job holds it for
+hours, so each user may have at most **2** unfinished jobs (validating,
+queued or running) and each organization **4**, counting all its members. A
+job over either limit is refused with 429; cancelling or finishing a job
+frees a slot. A job still training after **8 hours** is stopped and fails
+with `time_limit_exceeded`.
+
 ## When it fails
 
 A refused request gets an HTTP error straight away. Everything after that
@@ -334,6 +341,8 @@ count.
 | 400 / 403 `training_file: file '…' not found` / `you don't own file` | wrong id, or someone else's file | use the id from your own upload |
 | 400 `organization_id: you belong to several organizations …` | you're in more than one org and named none | name the org whose runners should train the job |
 | 400 `organization_id: you belong to no organization, so no runner can claim this job …` | you aren't in any org | join or create an organization first |
+| 429 `limit: you already have 2 unfinished fine-tuning jobs …` | you hold the most unfinished jobs one user may | wait for one to finish, or cancel one, then submit again |
+| 429 `limit: organization '…' already has 4 unfinished …` | your org holds the most unfinished jobs it may | wait for one of the org's jobs to finish, then submit again |
 | 400 / 403 `organization_id: …` | org doesn't exist, or you aren't a member | name one of your orgs, or leave it out |
 
 ### The dataset failed validation
@@ -380,6 +389,7 @@ would fail the same way again.
 | `no_trainable_examples` | no | nothing survived the chat template and cutoff; check the last turn is the assistant's and examples fit `max_seq_length` |
 | `invalid_dataset` | no | a line couldn't be converted for training; validate the file again |
 | `runner_lost` | no | the training worker stopped responding for 10 minutes; resubmit. A job is never restarted from step 0 without telling you. |
+| `time_limit_exceeded` | no | the job trained for longer than 8 hours and was stopped; use fewer `n_epochs`, fewer examples or a smaller `max_seq_length` |
 | `runner_restarted` | only if no step was logged | the training worker restarted mid-job. Before the first logged step the job is requeued; after it, the progress is lost and the job fails: resubmit. |
 | `runner_stopped` | yes | the worker's owner stopped the training worker during the run; the job goes back in the queue |
 | `unservable_adapter` | no | the adapter wouldn't load on vLLM; a platform bug, report it with the job id |
