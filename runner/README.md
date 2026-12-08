@@ -37,6 +37,38 @@ attempt.
 `--engine-cmd "llamafactory-cli train {config}"` runs a locally installed
 engine instead of the docker image.
 
+### As a service
+
+A job submitted on the site is only picked up while `serve` is running, so on
+a worker it runs as a systemd user unit,
+[`scripts/forge-runner.service`](../scripts/forge-runner.service), like the
+other Sheshnag services:
+
+```bash
+mkdir -p ~/.forge-runner ~/.config/systemd/user
+install -m 600 /dev/null ~/.forge-runner/env   # 0600 before the key goes in
+cat >> ~/.forge-runner/env <<'EOF'
+FORGE_BACKEND_URL=https://sheshnag.example.org
+FORGE_API_KEY=gk-...
+HF_HOME=/srv/forge/hf-cache
+EOF
+cp scripts/forge-runner.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now forge-runner
+loginctl enable-linger "$USER"     # keep running with nobody logged in
+journalctl --user -u forge-runner -f
+```
+
+`docker` must work for the user without sudo: rootless Docker (its `rootless`
+context needs no group), or membership of the `docker` group. Check with
+`docker info` as that user before enabling the unit. Pull the engine image by the digest
+the backend pins before the first job, and pre-cache every base model on the
+deployment's menu under `HF_HOME`, so a job does not start with a download.
+`systemctl --user stop forge-runner` stops a running job's container and
+reports it `runner_stopped`. If the env file has no `FORGE_API_KEY`, the unit
+stays `failed` (exit 2) and does not restart; fix the file and
+`systemctl --user restart forge-runner`.
+
 ## What it does with a job
 
 1. Downloads the training (and validation) file into `<work-dir>/<job_id>/data/`
@@ -69,6 +101,7 @@ engine instead of the docker image.
 | `network_error`, `worker_disk_full`, `engine_not_started`, `engine_killed` | yes | the worker, not the job |
 | `adapter_upload_failed` | yes | trained, but the upload failed; the zip stays in the job dir |
 | `runner_error` | yes | an unexpected error in forge-runner itself; the runner keeps serving |
+| `runner_stopped` | yes | the runner was stopped (SIGTERM, `systemctl stop`) during the run |
 | `training_failed` | yes | anything else; the message quotes the engine's last error line |
 
 ## Tests
