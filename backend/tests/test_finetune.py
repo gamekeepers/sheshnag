@@ -1035,6 +1035,19 @@ def test_heartbeat_tells_the_runner_to_stop_an_ended_job(_engine, auth_client, w
     assert _beat(worker_client, cancelled)["stop"] is True
 
 
+def test_models_flag_exactly_the_bases_create_accepts(auth_client, good_file, job_limits):
+    """The dashboard's base picker lists `finetunable` models: every one must
+    be accepted by create, and every other model refused."""
+    job_limits()        # one create per flagged base; the active-job cap is not under test
+    models = auth_client.get("/v1/models").json()["data"]
+    flagged = {m["id"] for m in models if m["finetunable"]}
+    assert BASE in flagged
+    assert not any(m["finetunable"] for m in models if m["source_type"] != "huggingface")
+    for m in models:
+        res = _create(auth_client, good_file, model=m["id"])
+        assert (res.status_code == 200) == (m["id"] in flagged), (m["id"], res.text)
+
+
 def test_cancel_running_job_tells_worker_to_stop(auth_client, worker_client, good_file):
     job = _claim(auth_client, worker_client, good_file)
     auth_client.post(f"/v1/fine_tuning/jobs/{job['job_id']}/cancel")

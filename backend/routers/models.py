@@ -18,6 +18,7 @@ from models import (
 from auth import get_human_context, require_role
 from catalog_seed import validate_entry_id
 from catalog_service import AdoptError, adopt
+from finetune_picker import is_finetunable
 from reconciliation import DRIFT, UNREGISTERED, find_entries_by_name
 
 router = APIRouter()
@@ -73,6 +74,9 @@ def list_models(
             "source_type": e.source_type,
             "source_ref": e.source_ref,
             "source_revision": e.source_revision,
+            # POST /v1/fine_tuning/jobs accepts it as a base: the dashboard's
+            # base-model picker lists these.
+            "finetunable": is_finetunable(e),
             "homepage_url": e.homepage_url,
             "created_at": e.created_at,
         })

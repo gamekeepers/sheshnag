@@ -225,6 +225,8 @@ def create_fine_tuning_job(
             detail=f"model: '{req.model}' is not a finetune-eligible catalogue entry. "
                    "Use the id of a huggingface-sourced model from GET /v1/models.",
         )
+    # The checks below are is_finetunable()'s, one at a time so each refusal
+    # names its own fix. Change one, change both.
     if not _COMMIT_SHA.fullmatch(entry.source_revision or ""):
         # The job pins its base from this field; a branch name like "main"
         # would let the base drift under a trained adapter, and vLLM never checks it.
