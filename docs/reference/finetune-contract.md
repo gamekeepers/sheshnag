@@ -245,8 +245,10 @@ supervises a run.
    readable by every org that has one of those jobs assigned.
 3. `POST /workers/finetune-progress`: send one per trainer log step
    (`current_step`, `total_steps`, `current_epoch`, `loss`, `learning_rate`,
-   `eval_loss`). The response's `stop: true` means the job was cancelled, so
-   kill the engine.
+   `eval_loss`). The response's `stop: true` means the job has ended
+   (cancelled, or failed past its time limit), so kill the engine. The
+   worker heartbeat answers `stop` the same way for the `current_job_id` it
+   names, every 30 s, so a run hung between logged steps is stopped too.
 4. `POST /workers/finetune-upload-adapter`: multipart. Send the zip (containing
    `adapter_config.json` and `adapter_model.safetensors`) plus `engine`,
    `engine_version`, `engine_image`, and `metrics` (JSON).
@@ -275,7 +277,7 @@ can run is capped. The constants are in `finetune_contract.py`.
 | --- | --- | --- |
 | Unfinished jobs per user (`validating_files`, `queued`, `running`) | 2 | create answers **429** `limit: you already have …`; finishing or cancelling a job frees a slot |
 | Unfinished jobs per org, across its members | 4 | create answers **429** `limit: organization '…' already has …` |
-| Training time of one run | 8 hours from `started_at` | the sweeper **fails** the job with `time_limit_exceeded`; the runner's next progress report is answered `{"stop": true}`, as for a cancel, and it stops the engine |
+| Training time of one run | 8 hours from `started_at` | the sweeper **fails** the job with `time_limit_exceeded`; the runner's next heartbeat or progress report is answered `{"stop": true}`, as for a cancel, and it stops the engine |
 
 A job is offered only to runners of the org it was submitted under
 (`finetune_jobs.org_id`), so its dataset never reaches another org's machine.

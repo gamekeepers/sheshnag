@@ -153,6 +153,21 @@ def engine():
     return CommandEngine([sys.executable, str(FAKE_ENGINE), "{config}"], version="0.9.5")
 
 
+def test_heartbeat_stop_ends_a_run_that_logs_no_steps(tmp_path, dataset, engine, monkeypatch):
+    """A run hung between steps sends no progress, so the progress reply can
+    never say stop: the heartbeat's answer has to stop the engine."""
+    import time as _time
+    monkeypatch.setenv("FAKE_ENGINE_MODE", "slow")          # 10 s per step
+    client = FakeClient(dataset)
+    started = _time.monotonic()
+    result = run_job(_job(), client, engine, tmp_path / "jobs", "worker-1",
+                     poll_interval=0.05, heartbeat=lambda: True)
+
+    assert result.status == "cancelled"
+    assert _time.monotonic() - started < 8                   # stopped, not run out
+    assert not client.uploads and not client.failures
+
+
 def test_successful_run_uploads_adapter(tmp_path, dataset, engine, monkeypatch):
     monkeypatch.setenv("FAKE_ENGINE_MODE", "ok")
     client = FakeClient(dataset)
