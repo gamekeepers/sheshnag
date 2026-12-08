@@ -1,6 +1,6 @@
 # systemd USER unit — forge-runner, the finetuning runner (runner/).
 # Install to ~/.config/systemd/user/ and manage with `systemctl --user`.
-# Rootless by design. %h expands to the user's home directory.
+# It runs without root. %h expands to the user's home directory.
 #
 # Paths match runner/README.md: the venv at ~/venvs/forge-runner, with
 # forge-runner installed into it. A unit pointing elsewhere enables cleanly
@@ -10,21 +10,25 @@
 #   FORGE_BACKEND_URL=https://sheshnag.example.org
 #   FORGE_API_KEY=gk-...        # a worker key of the org whose jobs it runs
 #   HF_HOME=/srv/forge/hf-cache # where the base models are pre-cached
-# Keep it mode 0600: it holds the worker key. It is required, not optional:
-# a missing file is the clearer error. EnvironmentFile only checks that the
-# file exists; if it lacks FORGE_API_KEY, `serve` exits 2 straight away, and
-# RestartPreventExitStatus=2 leaves the unit failed instead of restarting it
-# every 10s. Fix the file, then `systemctl --user restart forge-runner`.
+# Keep it mode 0600: it holds the worker key. The unit refuses to start
+# while the file is missing. EnvironmentFile only checks that the file
+# exists; if it lacks FORGE_API_KEY, `serve` exits 2 straight away, and
+# RestartPreventExitStatus=2 leaves the unit failed and visible. Fix the
+# file, then `systemctl --user restart forge-runner`.
 #
 # Training runs as `docker run` of the engine image the backend pins, so
-# `docker` must work for this user without sudo: rootless Docker (as on
-# watchtower, where the CLI's `rootless` context finds the user's socket
-# with no group needed), or membership of the `docker` group.
+# `docker` must work for this user without sudo: rootless Docker (the CLI's
+# `rootless` context finds the user's socket with no group needed), or
+# membership of the `docker` group.
 #
-# Stopping: systemd sends SIGTERM; the runner stops the training container
-# and reports the job failed (`runner_stopped`, retryable) before it exits,
-# so the job does not sit in `running` until the 10-minute runner_lost sweep.
-# TimeoutStopSec leaves room for `docker stop` and that report.
+# Stopping: systemd sends SIGTERM to the runner alone (KillMode=mixed); the
+# runner stops the training container and reports the job failed
+# (`runner_stopped`, retryable) before it exits, so the job does not sit in
+# `running` until the 10-minute runner_lost sweep. The `docker run` client is
+# kept out of the signal: a signalled client forwards it into the container
+# while the runner's `docker stop` is in flight. Anything left after the
+# runner exits is killed. TimeoutStopSec leaves room for `docker stop` and the
+# report.
 #
 # To keep it running with nobody logged in:  loginctl enable-linger $USER
 [Unit]
@@ -41,6 +45,7 @@ RestartSec=10
 # Exit 2 is a configuration error (no worker key, bad arguments): restarting
 # cannot fix it, so stay failed and visible in `systemctl --user status`.
 RestartPreventExitStatus=2
+KillMode=mixed
 TimeoutStopSec=120
 
 [Install]
