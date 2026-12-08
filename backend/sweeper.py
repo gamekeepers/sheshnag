@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 
+from finetune_contract import MAX_TRAINING_SECONDS
 from liveness import HEARTBEAT_TIMEOUT_SECONDS  # noqa: F401 — also re-exported for older imports
 from models import (
     Batch, BatchAssignment, FinetuneEvent, FinetuneJob, FinetuneJobAssignment, Worker, unix_now,
@@ -249,6 +250,33 @@ def fail_lost_finetune_jobs(db) -> int:
     return len(lost)
 
 
+def fail_overrunning_finetune_jobs(db, now: int | None = None) -> int:
+    """Fail running finetune jobs older than MAX_TRAINING_SECONDS.
+
+    The assignment is kept, as for a cancel: the runner is still training,
+    and its next progress report is answered {"stop": true} because the job
+    is no longer running, so it stops the engine. The poll-time release
+    drops the assignment afterwards. Returns the number of jobs failed.
+    """
+    cutoff = (now if now is not None else unix_now()) - MAX_TRAINING_SECONDS
+    overrun = (
+        db.query(FinetuneJob)
+        .filter(FinetuneJob.status == "running")
+        .filter(FinetuneJob.started_at.isnot(None), FinetuneJob.started_at < cutoff)
+        .all()
+    )
+    hours = MAX_TRAINING_SECONDS / 3600
+    for job in overrun:
+        message = (f"The job ran longer than the {hours:g}-hour training limit and was "
+                   "stopped. Train for fewer epochs or on a smaller dataset, then resubmit.")
+        job.error = json.dumps({"code": "time_limit_exceeded", "param": None, "message": message})
+        transition(db, job, "failed", message, level="error")
+        logger.warning("Failed finetune job %s: over the %gh training limit", job.id, hours)
+    if overrun:
+        db.commit()
+    return len(overrun)
+
+
 def release_finetune_jobs_held_by(db, worker_id: str) -> int:
     """Settle the finetune jobs still assigned to a runner that asks for work.
 
@@ -304,6 +332,7 @@ async def run_sweeper() -> None:
         try:
             sweep_stale_workers(db)
             fail_lost_finetune_jobs(db)
+            fail_overrunning_finetune_jobs(db)
         except Exception:
             logger.exception("Worker sweep failed — retrying next interval")
         finally:
