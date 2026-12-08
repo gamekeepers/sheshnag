@@ -46,12 +46,12 @@ other Sheshnag services:
 
 ```bash
 mkdir -p ~/.forge-runner ~/.config/systemd/user
-cat > ~/.forge-runner/env <<'EOF'
+install -m 600 /dev/null ~/.forge-runner/env   # 0600 before the key goes in
+cat >> ~/.forge-runner/env <<'EOF'
 FORGE_BACKEND_URL=https://sheshnag.example.org
 FORGE_API_KEY=gk-...
 HF_HOME=/srv/forge/hf-cache
 EOF
-chmod 600 ~/.forge-runner/env
 cp scripts/forge-runner.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now forge-runner
@@ -65,7 +65,9 @@ context needs no group), or membership of the `docker` group. Check with
 the backend pins before the first job, and pre-cache every base model on the
 deployment's menu under `HF_HOME`, so a job does not start with a download.
 `systemctl --user stop forge-runner` stops a running job's container and
-reports it `runner_stopped`.
+reports it `runner_stopped`. If the env file has no `FORGE_API_KEY`, the unit
+stays `failed` (exit 2) rather than restarting every 10 s; fix the file and
+`systemctl --user restart forge-runner`.
 
 ## What it does with a job
 

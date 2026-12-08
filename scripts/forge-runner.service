@@ -11,8 +11,10 @@
 #   FORGE_API_KEY=gk-...        # a worker key of the org whose jobs it runs
 #   HF_HOME=/srv/forge/hf-cache # where the base models are pre-cached
 # Keep it mode 0600: it holds the worker key. It is required, not optional:
-# without a key `serve` exits 2 straight away, and a missing file is the
-# clearer error.
+# a missing file is the clearer error. EnvironmentFile only checks that the
+# file exists; if it lacks FORGE_API_KEY, `serve` exits 2 straight away, and
+# RestartPreventExitStatus=2 leaves the unit failed instead of restarting it
+# every 10s. Fix the file, then `systemctl --user restart forge-runner`.
 #
 # Training runs as `docker run` of the engine image the backend pins, so
 # `docker` must work for this user without sudo: rootless Docker (as on
@@ -36,6 +38,9 @@ EnvironmentFile=%h/.forge-runner/env
 ExecStart=%h/venvs/forge-runner/bin/forge-runner serve --work-dir %h/forge-runner/jobs
 Restart=always
 RestartSec=10
+# Exit 2 is a configuration error (no worker key, bad arguments): restarting
+# cannot fix it, so stay failed and visible in `systemctl --user status`.
+RestartPreventExitStatus=2
 TimeoutStopSec=120
 
 [Install]
