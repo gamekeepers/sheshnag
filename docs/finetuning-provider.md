@@ -67,14 +67,14 @@ git clone https://github.com/gamekeepers/sheshnag.git
 python3 -m venv ~/venvs/forge-runner
 ~/venvs/forge-runner/bin/pip install ./sheshnag/runner
 
-# Settings. Mode 0600: the file holds the worker key.
+# Settings. Created 0600 before the worker key is written into it.
 mkdir -p ~/.forge-runner
-cat > ~/.forge-runner/env <<'EOF'
+install -m 600 /dev/null ~/.forge-runner/env
+cat >> ~/.forge-runner/env <<'EOF'
 FORGE_BACKEND_URL=https://sheshnag.example.edu
 FORGE_API_KEY=gk-...
 HF_HOME=/srv/forge/hf-cache
 EOF
-chmod 600 ~/.forge-runner/env
 ```
 
 **Before the first job, warm the caches.** A job that starts with a
@@ -84,9 +84,10 @@ multi-gigabyte download spends its time on the network, not the GPU:
   `ENGINE_IMAGE` in `backend/finetune_contract.py`, and the
   [Finetuning contract](reference/finetune-contract.md) names the engine
   version.
-- Download each base model on the deployment's menu into `HF_HOME`, for
-  with `huggingface-cli download` from the `huggingface_hub` package:
-  `HF_HOME=/srv/forge/hf-cache huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct`.
+- Download each base model on the deployment's menu into `HF_HOME`, at the
+  revision its catalogue entry pins, with `huggingface-cli download` from the
+  `huggingface_hub` package:
+  `HF_HOME=/srv/forge/hf-cache huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775`.
 
 ### Run it as a service
 
@@ -111,6 +112,10 @@ journalctl --user -u forge-runner -f
 You should see `Registered as worker …; polling https://…`. When the GPU is
 busy with other work you'll see `Only N GB VRAM free (< 4.5); not claiming a
 job`, and the runner tries again on the next poll.
+
+If `systemctl --user status forge-runner` shows `failed` with exit status 2,
+the env file has no `FORGE_API_KEY`. The unit does not retry a configuration
+error; fix the file and `systemctl --user restart forge-runner`.
 
 ---
 
