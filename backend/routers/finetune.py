@@ -22,10 +22,10 @@ from finetune_contract import (
 from finetune_picker import get_base_model_entry, trainable_base_entries
 from models import (
     FinetuneArtifact, FinetuneEvent, FinetuneJob, File as FileModel,
-    Organization, OrganizationMembership,
+    Organization, OrganizationMembership, User,
 )
 from schemas import FinetuneJobCreate
-from services.finetune_events import emit_event, transition
+from services.finetune_events import emit_event, lock_job, transition
 from services.finetune_validator import validate_finetune_job
 
 router = APIRouter()
@@ -162,7 +162,14 @@ def _check_active_job_limits(db: Session, user, org_id: str) -> None:
 
     The GPU is shared and a job holds it for hours: without a limit one user
     can queue a day of training ahead of everyone else.
+
+    Two creates at once would both count the same total and both pass. So
+    the user's row and then the org's row are locked first, always in that
+    order (no deadlock between creates), and stay locked until the create
+    commits its job: a second create waits, then counts the first one's job.
     """
+    db.query(User.id).filter(User.id == user.id).with_for_update().one()
+    db.query(Organization.id).filter(Organization.id == org_id).with_for_update().one()
     active = db.query(FinetuneJob).filter(FinetuneJob.status.in_(ACTIVE_STATUSES))
     mine = active.filter(FinetuneJob.user_id == user.id).count()
     if mine >= MAX_ACTIVE_JOBS_PER_USER:
@@ -326,6 +333,9 @@ def cancel_fine_tuning_job(
     answered with {"stop": true}."""
     user, _api_key = ctx
     job = _get_owned_job(db, user, job_id)
+    # Locked and re-read: an adapter upload, failure report or sweep may be
+    # ending the job right now, and a cancel must not overwrite its outcome.
+    job = lock_job(db, job.id)
 
     if job.status in TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail=f"Job is already {job.status}")

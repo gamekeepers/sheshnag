@@ -279,6 +279,14 @@ can run is capped. The constants are in `finetune_contract.py`.
 | Unfinished jobs per org, across its members | 4 | create answers **429** `limit: organization '…' already has …` |
 | Training time of one run | 8 hours from `started_at` | the sweeper **fails** the job with `time_limit_exceeded`; the runner's next heartbeat or progress report is answered `{"stop": true}`, as for a cancel, and it stops the engine |
 
+The limits hold under concurrent requests. A create locks the user's row,
+then the org's, before counting, and keeps both locks until its job is
+committed, so two creates at once cannot both take the last slot. Every
+writer that ends a job (cancel, adapter upload, failure report, the
+time-limit and lost-runner sweeps, a restarted runner's release) first
+locks the job's row with `lock_job()` and re-checks its status, so whichever
+lands second sees the first one's outcome instead of overwriting it.
+
 A job is offered only to runners of the org it was submitted under
 (`finetune_jobs.org_id`), so its dataset never reaches another org's machine.
 

@@ -22,7 +22,7 @@ from finetune_picker import finetune_picker
 from finetune_contract import (
     ALL_LINEAR, ENGINE, ENGINE_IMAGE, adapter_unservable_reasons,
 )
-from services.finetune_events import InvalidTransition, emit_event, transition
+from services.finetune_events import InvalidTransition, emit_event, lock_job, transition
 from sweeper import (
     MAX_BATCH_ATTEMPTS, release_finetune_jobs_held_by, requeue_or_fail_batch,
     requeue_or_fail_finetune_job,
@@ -699,8 +699,13 @@ class FinetuneFailureReport(BaseModel):
 
 
 def _get_assigned_finetune_job(db: Session, job_id: str, worker_id: str) -> FinetuneJob:
-    """Resolve a finetune job currently assigned to this worker, else 404/403."""
-    job = db.query(FinetuneJob).filter(FinetuneJob.id == job_id).first()
+    """Resolve a finetune job currently assigned to this worker, else 404/403.
+
+    The row is locked until the request commits (lock_job), so the status the
+    caller checks cannot change under it: a cancel or a sweep that ends the
+    job waits, and then sees this request's outcome, or wins first and this
+    request sees theirs."""
+    job = lock_job(db, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Finetune job not found")
 
