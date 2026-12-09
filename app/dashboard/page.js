@@ -11,6 +11,7 @@ import DocsLink from '../components/DocsLink';
 import { changePassword } from '../lib/changePassword';
 import SheshnagLogo from '../components/SheshnagLogo';
 import Playground from './Playground';
+import Finetune from './Finetune';
 import './dashboard.css';
 
 const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
@@ -516,7 +517,7 @@ export default function DashboardPage() {
       loadModels();  // the first-batch sample names a live catalogue id
     } else if (activeTab === 'models') {
       loadModels();
-    } else if (activeTab === 'playground') {
+    } else if (activeTab === 'playground' || activeTab === 'finetune') {
       loadModels();  // the picker lists the live catalogue
     } else if (activeTab === 'files') {
       loadFiles();
@@ -1376,6 +1377,9 @@ export default function DashboardPage() {
           </div>
           <div className={`nav-item ${activeTab === 'playground' ? 'active' : ''}`} onClick={() => setActiveTab('playground')} title="Playground">
             <span className="ic">🧪</span> <span className="nav-label">Playground</span>
+          </div>
+          <div className={`nav-item ${activeTab === 'finetune' ? 'active' : ''}`} onClick={() => setActiveTab('finetune')} title="Finetune">
+            <span className="ic">🎛️</span> <span className="nav-label">Finetune</span>
           </div>
           <div className={`nav-item ${activeTab === 'usage' ? 'active' : ''}`} onClick={() => setActiveTab('usage')} title="Usage">
             <span className="ic">📈</span> <span className="nav-label">Usage</span>
@@ -2251,6 +2255,21 @@ export default function DashboardPage() {
                 servableRuntimes={servableRuntimes}
                 modelsLoaded={modelsLoaded}
                 onBatchCreated={loadBatches}
+              />
+            )}
+          </div>
+
+          {/* ============ FINETUNE PAGE ============ */}
+          <div className={`page-panel ${activeTab === 'finetune' ? 'active' : ''}`}>
+            <h1 className="page-title">Finetune</h1>
+            <p className="page-sub">Train a LoRA adapter on your own chat data, watch it train, and download it. The same jobs the <span className="mono">/v1/fine_tuning</span> API creates.</p>
+            {activeTab === 'finetune' && (
+              <Finetune
+                backend={BACKEND}
+                getHeaders={getHeaders}
+                catalog={modelCatalog}
+                orgId={selectedOrg?.id}
+                orgName={selectedOrg?.name}
               />
             )}
           </div>

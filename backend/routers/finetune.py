@@ -7,7 +7,6 @@ statuses, limits, what serving needs — is finetune_contract.py; the prose
 version is docs/reference/finetune-contract.md.
 """
 import json
-import re
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -19,7 +18,7 @@ from finetune_contract import (
     ACTIVE_STATUSES, ENGINE, ENGINE_VERSION, MAX_ACTIVE_JOBS_PER_ORG, MAX_ACTIVE_JOBS_PER_USER,
     TERMINAL_STATUSES,
 )
-from finetune_picker import get_base_model_entry, trainable_base_entries
+from finetune_picker import _COMMIT_SHA, get_base_model_entry, trainable_base_entries
 from models import (
     FinetuneArtifact, FinetuneEvent, FinetuneJob, File as FileModel,
     Organization, OrganizationMembership, User,
@@ -31,7 +30,6 @@ from services.finetune_validator import validate_finetune_job
 router = APIRouter()
 
 DATASET_PURPOSE = "fine-tune"
-_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 # ─── Serialisation ─────────────────────────────────────────
@@ -225,6 +223,8 @@ def create_fine_tuning_job(
             detail=f"model: '{req.model}' is not a finetune-eligible catalogue entry. "
                    "Use the id of a huggingface-sourced model from GET /v1/models.",
         )
+    # The checks below are is_finetunable()'s, one at a time so each refusal
+    # names its own fix. Change one, change both.
     if not _COMMIT_SHA.fullmatch(entry.source_revision or ""):
         # The job pins its base from this field; a branch name like "main"
         # would let the base drift under a trained adapter, and vLLM never checks it.
