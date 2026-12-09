@@ -156,6 +156,38 @@ are the ones that separate a deployment from a laptop:
 
 Google sign-in has its own setup — see
 [Google OAuth](reference/google-oauth.md).
+
+### Outbound access
+
+The backend makes a few HTTPS calls out. None is needed to accept and run
+batches. Where a call is blocked, the feature that uses it degrades instead of
+failing, so check this before you assume everything works:
+
+| Destination | Used for | If it is blocked |
+|---|---|---|
+| `huggingface.co` | The finetune dataset validator downloads the base model's tokenizer to count tokens exactly. Auto-adopt confirms worker-reported Hugging Face weights against the hub. | Token counts fall back to a chars/4 estimate. HF weights a worker reports stay quarantined until an admin adopts them. |
+| `registry.ollama.ai` | Auto-adopt confirms worker-reported Ollama weights against the registry. | Those weights stay quarantined until an admin adopts them. |
+| `api.mailgun.net` | Password-reset and invite emails, when `MAILGUN_*` is set. | Emails are not sent. |
+
+**Exact token counts.** A finetuning job's `training_file_stats` records how
+its tokens were counted: `token_count_method` is
+`tokenizer:<repo>@<revision>` for an exact count and `estimate:chars/4` for the
+fallback. The counts feed the length histogram, the warning about examples
+longer than `max_seq_length` (which will be truncated), and the job's
+`trained_tokens`, so an estimate makes all three approximate. (Even an exact
+count approximates the chat template's own tokens, a few per turn.) To get
+exact counts:
+
+- allow outbound HTTPS from the backend host to `huggingface.co`, and
+- for a gated base (Llama, Gemma and the like), set `HF_TOKEN` in
+  `backend/.env` to a token from an account that has accepted that model's
+  licence, then restart the backend. Without it, a gated base's tokenizer
+  cannot be downloaded and its jobs are counted by estimate.
+
+The tokenizer is fetched once per base and revision, then kept in memory; a
+failed fetch is retried on the next job. The backend log says
+`Tokenizer for <repo> unavailable (...) — estimating tokens` when it falls
+back.
 ## 3. First start, and securing the admin account
 
 On first startup `Base.metadata.create_all()` creates every table and the
@@ -746,6 +778,7 @@ Before deploying to production, address each item and note whether it requires a
 - [ ] **Google OAuth** — register your production domain with Google Cloud Console. Set the same `GOOGLE_CLIENT_ID` in both `.env` and `backend/.env`.
 - [ ] **Email (Mailgun)** — configure `MAILGUN_*` vars for password reset, invites, and notifications. Gracefully skipped if unset, but you lose email functionality.
 - [ ] **Reverse proxy** — route `/api/` to backend :8000, `/` to frontend :3000. See [Put it behind TLS](#6-put-it-behind-tls).
+- [ ] **Outbound access**: the backend can reach `huggingface.co`, and `HF_TOKEN` is set if the catalogue has gated bases, so finetuning token counts are exact. See [Outbound access](#outbound-access).
 - [ ] **Documentation** — run `mkdocs build` and serve `site/` at `/docs/`, so your providers and users have something to read that matches what you deployed. See [Serve the documentation](#serve-the-documentation).
 
 ## See also

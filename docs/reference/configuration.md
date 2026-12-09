@@ -1,10 +1,11 @@
 # Configuration
 
-Every environment variable the platform reads at runtime, across all three
+Every environment variable the platform reads at runtime, across all four
 components. Defaults are taken from live code.
 
 *Verified against code: 2026-08-26. Carried over from `setup.md`, which was
-audited on 2026-08-02.*
+audited on 2026-08-02. `HF_TOKEN` and the finetuning runner section: verified
+2026-12-09.*
 
 This is a reference — look things up here. For how to configure a real
 deployment in the right order, see
@@ -38,6 +39,7 @@ Every variable the platform reads at runtime. Defaults are pulled from live code
 | `MAILGUN_FROM` | no | `Sheshnag support <noreply@sheshnag.io>` | Default sender address for platform emails. |
 | `CATALOG_AUTO_ADOPT` | no | `registry-confirmed` | Auto-register worker-discovered models whose file hash the public registry confirms for their name (sweeper pass, every 60s). `off` keeps every unknown hash quarantined for manual `POST /v1/models/adopt`. |
 | `CATALOG_AUTO_ADOPT_ENABLED` | no | `true` | Whether auto-adopted entries are user-selectable immediately. `false` stages them (`enabled: false`) until an admin flips them in the Models tab. |
+| `HF_TOKEN` | no | _(unset)_ | Hugging Face token, used when the finetune dataset validator downloads a base model's tokenizer to count tokens exactly. Needed for gated bases (the token's account must have accepted the model's licence); for public ones it only raises the hub's rate limit. Without a tokenizer the validator falls back to a chars/4 estimate and records `token_count_method: "estimate:chars/4"` in the job's `training_file_stats`. See [Outbound access](../self-host.md#outbound-access). |
 | `CORS_ORIGINS` | no | `"*"` (all origins) | Comma-separated list of allowed origins for CORS. Keep the default for local dev; set to your frontend URL(s) in production. See also the [credentials warning](https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS/Errors/CORSMissingAllowCredentialsWildcard). |
 
 **Old `.env` caveat:** `CORS_ORIGINS` used to be listed in `backend/.env.example` while doing nothing — origins were hardcoded to `["*"]` in `main.py`. It is now read from the environment, so the variable behaves as its name suggests and no code change is needed at deploy time.
@@ -146,3 +148,38 @@ never being handed a single batch. The daemon logs one warning
 > vLLM has no hybrid mode at all.
 
 See [Daemon internals](daemon.md) for the architecture and the backend contract.
+
+### Finetuning runner (`runner/`)
+
+forge-runner trains finetuning jobs. It is a separate process from the
+daemon, configured by CLI flags; three of them take their default from the
+environment. The systemd unit reads those from `~/.forge-runner/env`
+(keep it mode 0600: it holds the worker key). Setup is in
+[Lend a GPU for finetuning](../finetuning-provider.md).
+
+| Env var | Flag | Default | Description |
+|---|---|---|---|
+| `FORGE_BACKEND_URL` | `--backend-url` | `http://localhost:8000` | Control plane API URL |
+| `FORGE_API_KEY` | `--api-key` | _(required)_ | Worker `gk-` key of the org whose jobs it trains. Without one, `serve` exits with status 2 and the unit stays failed instead of restarting. |
+| `HF_HOME` | `--hf-cache` | `~/.cache/huggingface` | Hugging Face cache holding the pre-downloaded base models. Mounted into the training container as `/hf-cache`. |
+
+The flag wins over the environment. The other flags of `forge-runner serve`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--work-dir` | `~/forge-runner/jobs` | Per-job datasets, engine config, logs and the adapter zip |
+| `--hostname` | the machine's hostname | Name to register under. Registration matches on it, so a restarted runner keeps its worker id |
+| `--poll-interval` | 10 | Seconds between polls for a job |
+| `--min-free-vram-gb` | 4.5 | Do not claim a job while less GPU memory than this is free |
+| `--engine-cmd` | _(unset: `docker run`)_ | Run this instead of Docker; `{config}` is replaced by the config path |
+| `--image` | the pinned LLaMA-Factory image | Used by `run-local` only. `serve` runs the `engine_image` the backend sends with each job |
+| `-v`, `--verbose` | off | Debug logging |
+
+`forge-runner run-local --job job.json --train train.jsonl [--validation
+val.jsonl]` runs one job with no backend, and takes the same engine flags
+(`--work-dir`, `--image`, `--hf-cache`, `--engine-cmd`, `-v`).
+
+The runner does not read `HF_TOKEN` and passes no token into the training
+container. A base missing from `HF_HOME` is downloaded when the job starts,
+which works only for public repos, and only on a machine that can reach the
+hub. Download gated bases into `HF_HOME` beforehand.
