@@ -1115,6 +1115,83 @@ def test_lost_runner_fails_job_instead_of_requeueing(_engine, auth_client, worke
         auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}/events?limit=100").json())
 
 
+def test_lost_sweep_spares_a_job_claimed_again_after_its_listing(
+        _engine, auth_client, worker_client, good_file):
+    """The sweep lists a job whose worker went silent; before it writes, the
+    job is requeued and claimed again (a new started_at). The new run is not
+    the one the sweep found, so it is left running."""
+    from sqlalchemy import event
+    from sweeper import fail_lost_finetune_jobs, FINETUNE_RUNNER_LOST_SECONDS
+    from models import FinetuneJob
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+    _age_worker(_engine, worker_client.worker_id, FINETUNE_RUNNER_LOST_SECONDS + 60)
+
+    db = sessionmaker(bind=_engine)()
+    listed = []
+
+    @event.listens_for(db, "do_orm_execute")
+    def reclaim_after_the_listing(state):
+        if listed or not state.is_select:
+            return None
+        listed.append(True)
+        rows = state.invoke_statement().freeze()
+        other = sessionmaker(bind=_engine)()
+        try:
+            other.query(FinetuneJob).filter(FinetuneJob.id == job_id).update(
+                {"started_at": FinetuneJob.started_at + 1})
+            other.commit()
+        finally:
+            other.close()
+        return rows()
+    try:
+        fail_lost_finetune_jobs(db)
+    finally:
+        db.close()
+    assert listed, "the sweep never listed the job"
+    job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert job["status"] == "running" and job["error"] is None
+
+
+def test_create_lock_does_not_block_foreign_key_inserts(
+        _engine, make_file, job_limits, monkeypatch):
+    """While a create holds its limit lock, another transaction can still
+    take FOR KEY SHARE on the user row, as a foreign-key insert does."""
+    import threading
+    from sqlalchemy import text
+    import routers.finetune as router
+    from models import User
+    job_limits()
+    user = _fresh_user(_engine)
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+
+    holding, release, responses = threading.Event(), threading.Event(), []
+    real = router._check_active_job_limits
+
+    def hold(db, user, org_id):
+        real(db, user, org_id)
+        holding.set()
+        release.wait(10)
+    monkeypatch.setattr(router, "_check_active_job_limits", hold)
+    with _client_for(_engine, user) as client:
+        t = threading.Thread(target=lambda: responses.append(
+            client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))))
+        t.start()
+        try:
+            assert holding.wait(10), responses and responses[0].text
+            other = sessionmaker(bind=_engine)()
+            try:
+                other.execute(text("SET LOCAL lock_timeout = '2s'"))
+                other.query(User.id).filter(User.id == user.id).with_for_update(
+                    key_share=True, read=True).one()
+            finally:
+                other.rollback()
+                other.close()
+        finally:
+            release.set()
+            t.join(10)
+    assert responses and responses[0].status_code == 200, responses and responses[0].text
+
+
 @pytest.mark.parametrize("vram_free, claims", [
     (4.0, False),    # 48 GB card with 4 GB free: 1.5 GB x 3.2 = 4.8 GB needed
     (48.0, True),

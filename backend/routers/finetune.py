@@ -167,9 +167,12 @@ def _check_active_job_limits(db: Session, user, org_id: str) -> None:
     the user's row and then the org's row are locked first, always in that
     order (no deadlock between creates), and stay locked until the create
     commits its job: a second create waits, then counts the first one's job.
+    The lock is FOR NO KEY UPDATE (key_share=True): it orders creates
+    against each other, and inserts elsewhere that reference the user or org
+    by foreign key take FOR KEY SHARE, which it does not block.
     """
-    db.query(User.id).filter(User.id == user.id).with_for_update().one()
-    db.query(Organization.id).filter(Organization.id == org_id).with_for_update().one()
+    db.query(User.id).filter(User.id == user.id).with_for_update(key_share=True).one()
+    db.query(Organization.id).filter(Organization.id == org_id).with_for_update(key_share=True).one()
     active = db.query(FinetuneJob).filter(FinetuneJob.status.in_(ACTIVE_STATUSES))
     mine = active.filter(FinetuneJob.user_id == user.id).count()
     if mine >= MAX_ACTIVE_JOBS_PER_USER:

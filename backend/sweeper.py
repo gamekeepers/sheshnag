@@ -241,10 +241,15 @@ def fail_lost_finetune_jobs(db) -> int:
     )
     failed = 0
     # Each row locked and re-checked before the write, as in
-    # fail_overrunning_finetune_jobs: the job may have ended meanwhile.
-    for job_id, worker_id in [(j.id, w.id) for j, w in lost]:
+    # fail_overrunning_finetune_jobs: the job may have ended, or been requeued
+    # and claimed again by a live worker, after the query above. Only the run
+    # the query found, on the worker it found, is failed.
+    for job_id, worker_id, started_at in [(j.id, w.id, j.started_at) for j, w in lost]:
         job = lock_job(db, job_id)
-        if job is None or job.status != "running":
+        holder = db.query(FinetuneJobAssignment.worker_id).filter(
+            FinetuneJobAssignment.job_id == job_id).scalar()
+        if (job is None or job.status != "running" or job.started_at != started_at
+                or holder != worker_id):
             db.commit()      # releases the lock
             continue
         minutes = FINETUNE_RUNNER_LOST_SECONDS // 60
