@@ -34,7 +34,7 @@ class RunResult:
 
 def run_job(job: Job, client, engine, work_root: Path, worker_id: str, *,
             poll_interval: float = 2.0,
-            heartbeat: Optional[Callable[[], None]] = None) -> RunResult:
+            heartbeat: Optional[Callable[[], Optional[bool]]] = None) -> RunResult:
     workdir = (work_root / job.job_id).resolve()
     (workdir / "data").mkdir(parents=True, exist_ok=True)
 
@@ -101,8 +101,12 @@ def run_job(job: Job, client, engine, work_root: Path, worker_id: str, *,
                     logger.info("Job %s cancelled by the backend; stopping the engine", job.job_id)
                     proc.stop()
                     return RunResult("cancelled")
-            if heartbeat:
-                heartbeat()
+            # The heartbeat answers stop too: a run hung between logged steps
+            # sends no progress, so only the heartbeat can stop it.
+            if heartbeat and heartbeat():
+                logger.info("Job %s ended on the backend; stopping the engine", job.job_id)
+                proc.stop()
+                return RunResult("cancelled")
             if rc is not None:
                 break
             time.sleep(poll_interval)

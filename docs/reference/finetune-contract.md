@@ -245,8 +245,10 @@ supervises a run.
    readable by every org that has one of those jobs assigned.
 3. `POST /workers/finetune-progress`: send one per trainer log step
    (`current_step`, `total_steps`, `current_epoch`, `loss`, `learning_rate`,
-   `eval_loss`). The response's `stop: true` means the job was cancelled, so
-   kill the engine.
+   `eval_loss`). The response's `stop: true` means the job has ended
+   (cancelled, or failed past its time limit), so kill the engine. The
+   worker heartbeat answers `stop` the same way for the `current_job_id` it
+   names, every 30 s, so a run hung between logged steps is stopped too.
 4. `POST /workers/finetune-upload-adapter`: multipart. Send the zip (containing
    `adapter_config.json` and `adapter_model.safetensors`) plus `engine`,
    `engine_version`, `engine_image`, and `metrics` (JSON).
@@ -265,6 +267,28 @@ batches leaves finetune jobs alone. If a running job's runner stops
 heartbeating for 10 minutes, the job is **failed** with `runner_lost` and a
 message telling the user to resubmit. It is never requeued from step 0
 without their knowledge. Neither message names the provider's machine.
+
+### Limits on use
+
+The GPU is shared and a job holds it for hours, so how much one user or org
+can run is capped. The constants are in `finetune_contract.py`.
+
+| Limit | Value | When it bites |
+| --- | --- | --- |
+| Unfinished jobs per user (`validating_files`, `queued`, `running`) | 2 | create answers **429** `limit: you already have …`; finishing or cancelling a job frees a slot |
+| Unfinished jobs per org, across its members | 4 | create answers **429** `limit: organization '…' already has …` |
+| Training time of one run | 8 hours from `started_at` | the sweeper **fails** the job with `time_limit_exceeded`; the runner's next heartbeat or progress report is answered `{"stop": true}`, as for a cancel, and it stops the engine |
+
+The limits hold under concurrent requests. A create locks the user's row,
+then the org's, before counting, and keeps both locks until its job is
+committed, so two creates at once cannot both take the last slot. Every
+writer that ends a job (cancel, adapter upload, failure report, the
+time-limit and lost-runner sweeps, a restarted runner's release) first
+locks the job's row with `lock_job()` and re-checks its status, so whichever
+lands second sees the first one's outcome instead of overwriting it.
+
+A job is offered only to runners of the org it was submitted under
+(`finetune_jobs.org_id`), so its dataset never reaches another org's machine.
 
 A runner that restarts keeps its worker id (registration matches on hostname)
 and heartbeats again at once, so its next poll settles the job it held:
@@ -295,8 +319,6 @@ and heartbeats again at once, so its next poll settles the job it held:
   it, stats are estimates. Set `HF_TOKEN` for rate limits.
 - Free VRAM is as fresh as the last heartbeat (30 s). The runner's
   `--min-free-vram-gb` check just before it polls is the second guard.
-- Any provider's runner may claim any org's job (#193). Tighten by filtering
-  the claim on `finetune_jobs.org_id` before users outside the team get access.
 
 ## Fixed rules
 

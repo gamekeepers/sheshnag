@@ -70,6 +70,27 @@ def validator_uses_test_db(_engine, monkeypatch):
                         lambda ref, rev: (_ws_count, "test:whitespace"))
 
 
+@pytest.fixture(autouse=True)
+def no_active_job_limits(monkeypatch):
+    """The suite's tests share one user and leave jobs unfinished, so the
+    active-job limits would refuse most creates. Tests of the limits set them
+    back with `job_limits`."""
+    import routers.finetune as router
+    monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_USER", 10**6)
+    monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_ORG", 10**6)
+
+
+@pytest.fixture
+def job_limits(monkeypatch):
+    """Set the active-job limits for one test: job_limits(user=1, org=2)."""
+    import routers.finetune as router
+
+    def set_limits(user=10**6, org=10**6):
+        monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_USER", user)
+        monkeypatch.setattr(router, "MAX_ACTIVE_JOBS_PER_ORG", org)
+    return set_limits
+
+
 def _example(user="hi there", assistant="hello, how can I help"):
     return {"messages": [{"role": "user", "content": user},
                          {"role": "assistant", "content": assistant}]}
@@ -778,6 +799,242 @@ def test_upload_rejects_non_adapter_zip(auth_client, worker_client, good_file):
     assert auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}").json()["status"] == "running"
 
 
+def _ft_body(file_id, **extra):
+    return {"model": BASE, "training_file": file_id, **extra}
+
+
+def test_user_limit_refuses_a_job_over_it_until_one_finishes(_engine, make_file, job_limits):
+    job_limits(user=1)
+    user = _fresh_user(_engine)
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+    with _client_for(_engine, user) as client:
+        first = client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))
+        assert first.status_code == 200, first.text
+
+        over = client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))
+        assert over.status_code == 429
+        assert over.json()["detail"].startswith("limit: you already have 1 unfinished")
+        assert "cancel one" in over.json()["detail"]
+
+        client.post(f"/v1/fine_tuning/jobs/{first.json()['id']}/cancel")
+        again = client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))
+        assert again.status_code == 200, again.text
+
+
+def test_org_limit_counts_every_members_jobs(_engine, make_file, job_limits):
+    """The org limit is shared: a second member submitting under the same org
+    is refused, while their own org still has room."""
+    job_limits(org=1)
+    owner, member = _fresh_user(_engine), _fresh_user(_engine)
+    shared_org, member_org = _own_org_id(_engine, owner), _own_org_id(_engine, member)
+    db = sessionmaker(bind=_engine)()
+    db.add(OrganizationMembership(user_id=member.id, org_id=shared_org, role="admin"))
+    db.commit()
+    db.close()
+    owner_file = make_file(_jsonl([_example() for _ in range(12)]), user_id=owner.id)
+    member_file = make_file(_jsonl([_example() for _ in range(12)]), user_id=member.id)
+
+    with _client_for(_engine, owner) as client:
+        assert client.post("/v1/fine_tuning/jobs", json=_ft_body(owner_file)).status_code == 200
+    with _client_for(_engine, member) as client:
+        over = client.post("/v1/fine_tuning/jobs",
+                           json=_ft_body(member_file, organization_id=shared_org))
+        assert over.status_code == 429
+        assert f"organization '{shared_org}' already has 1 unfinished" in over.json()["detail"]
+        ok = client.post("/v1/fine_tuning/jobs",
+                         json=_ft_body(member_file, organization_id=member_org))
+        assert ok.status_code == 200, ok.text
+
+
+def _race(calls):
+    """Run each call on its own thread at once; return their results in order."""
+    import threading
+    results = [None] * len(calls)
+
+    def run(i, call):
+        results[i] = call()
+    threads = [threading.Thread(target=run, args=(i, c)) for i, c in enumerate(calls)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    return results
+
+
+@pytest.fixture
+def slow_limit_check(monkeypatch):
+    """Hold every create for 0.5 s just after its limit check, so two
+    concurrent creates both count before either commits unless the check
+    serializes them."""
+    import time
+    import routers.finetune as router
+    real = router._check_active_job_limits
+
+    def slow(*args, **kwargs):
+        real(*args, **kwargs)
+        time.sleep(0.5)
+    monkeypatch.setattr(router, "_check_active_job_limits", slow)
+
+
+def test_concurrent_creates_cannot_pass_the_user_limit(_engine, make_file, job_limits,
+                                                       slow_limit_check):
+    job_limits(user=1)
+    user = _fresh_user(_engine)
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+    # Both clients open before either request starts: _client_for clears the
+    # app's DB override on exit, which must not happen mid-request.
+    with _client_for(_engine, user) as a, _client_for(_engine, user) as b:
+        codes = sorted(r.status_code for r in _race([
+            lambda: a.post("/v1/fine_tuning/jobs", json=_ft_body(file_id)),
+            lambda: b.post("/v1/fine_tuning/jobs", json=_ft_body(file_id)),
+        ]))
+    assert codes == [200, 429]
+
+
+def test_concurrent_creates_cannot_pass_the_org_limit(_engine, make_file, job_limits,
+                                                      slow_limit_check):
+    """Two members of one org, one slot left in it: exactly one job is created."""
+    job_limits(org=1)
+    owner, member = _fresh_user(_engine), _fresh_user(_engine)
+    shared_org = _own_org_id(_engine, owner)
+    db = sessionmaker(bind=_engine)()
+    db.add(OrganizationMembership(user_id=member.id, org_id=shared_org, role="admin"))
+    db.commit()
+    db.close()
+    owner_file = make_file(_jsonl([_example() for _ in range(12)]), user_id=owner.id)
+    member_file = make_file(_jsonl([_example() for _ in range(12)]), user_id=member.id)
+    with _client_for(_engine, owner) as a, _client_for(_engine, member) as b:
+        codes = sorted(r.status_code for r in _race([
+            lambda: a.post("/v1/fine_tuning/jobs",
+                           json=_ft_body(owner_file, organization_id=shared_org)),
+            lambda: b.post("/v1/fine_tuning/jobs",
+                           json=_ft_body(member_file, organization_id=shared_org)),
+        ]))
+    assert codes == [200, 429]
+
+
+def test_timeout_sweep_does_not_overwrite_a_cancel_that_landed_first(
+        _engine, auth_client, worker_client, good_file, monkeypatch):
+    """The sweep has listed the job as overrunning; the user cancels before
+    the sweep writes. The job stays cancelled and gets no timeout event."""
+    from sqlalchemy import event
+    import sweeper
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+
+    db = sessionmaker(bind=_engine)()
+    listed = []
+
+    @event.listens_for(db, "do_orm_execute")
+    def cancel_after_the_listing(state):
+        """The sweep's first query lists the job as running; the cancel
+        commits right after it, before the sweep writes anything."""
+        if listed or not state.is_select:
+            return None
+        listed.append(True)
+        rows = state.invoke_statement().freeze()
+        assert auth_client.post(f"/v1/fine_tuning/jobs/{job_id}/cancel").status_code == 200
+        return rows()
+    try:
+        # Other tests' running jobs may be swept too; only this job matters.
+        sweeper.fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60)
+    finally:
+        db.close()
+    assert listed, "the sweep never listed the job"
+    job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert job["status"] == "cancelled" and job["error"] is None
+    events = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}/events?limit=100").json()["data"]
+    assert not any("training limit" in e["message"] for e in events)
+
+
+def test_timeout_sweep_waits_for_an_upload_in_flight_and_keeps_its_success(
+        _engine, auth_client, worker_client, good_file, monkeypatch):
+    """An upload has read the job as running and is still writing when the
+    sweep runs: the sweep waits for the upload's commit, then leaves the
+    succeeded job alone."""
+    import threading
+    import time
+    import routers.workers as workers
+    import sweeper
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+    reading = threading.Event()
+    real_read = workers._read_adapter_zip
+
+    def slow_read(path):
+        reading.set()            # the upload holds the job's row from here
+        time.sleep(1.0)
+        return real_read(path)
+    monkeypatch.setattr(workers, "_read_adapter_zip", slow_read)
+
+    def sweep():
+        assert reading.wait(30), "the upload never reached the adapter read"
+        db = sessionmaker(bind=_engine)()
+        try:   # other tests' running jobs may be swept too; only this job matters
+            sweeper.fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60)
+        finally:
+            db.close()
+    upload, _ = _race([lambda: _upload(worker_client, job_id, _adapter_zip()), sweep])
+
+    assert upload.status_code == 200, upload.text
+    job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert job["status"] == "succeeded" and job["error"] is None
+
+
+def test_overrunning_job_fails_and_its_runner_is_told_to_stop(
+        _engine, auth_client, worker_client, good_file):
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    from sweeper import fail_overrunning_finetune_jobs
+    job = _claim(auth_client, worker_client, good_file)
+    job_id = job["job_id"]
+
+    db = sessionmaker(bind=_engine)()
+    fail_overrunning_finetune_jobs(db)                  # just started: inside the limit
+    assert auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()["status"] == "running"
+    assert fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60) >= 1
+    db.close()
+
+    done = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert done["status"] == "failed"
+    assert done["error"]["code"] == "time_limit_exceeded"
+    assert "8-hour" in done["error"]["message"]
+    res = worker_client.post("/workers/finetune-progress", json={
+        "job_id": job_id, "worker_id": worker_client.worker_id,
+        "current_step": 900, "total_steps": 1000, "current_epoch": 2.7})
+    assert res.json()["stop"] is True                   # the runner stops the engine
+    assert _upload(worker_client, job_id, _adapter_zip()).status_code == 409
+
+
+def _beat(worker_client, job_id):
+    return worker_client.post(f"/workers/{worker_client.worker_id}/heartbeat", json={
+        "activity": "busy", "current_job_id": job_id,
+        "vram_total_gb": 48.0, "vram_available_gb": 40.0}).json()
+
+
+def test_heartbeat_tells_the_runner_to_stop_an_ended_job(_engine, auth_client, worker_client, good_file):
+    """A run hung between logged steps sends no progress report, so the
+    heartbeat must carry the stop: after the time limit, and after a cancel."""
+    from finetune_contract import MAX_TRAINING_SECONDS
+    from models import unix_now
+    from sweeper import fail_overrunning_finetune_jobs
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+    assert _beat(worker_client, job_id)["stop"] is False     # still running
+    assert _beat(worker_client, None)["stop"] is False       # idle beat
+    assert _beat(worker_client, "batch_not_a_job")["stop"] is False
+
+    db = sessionmaker(bind=_engine)()
+    fail_overrunning_finetune_jobs(db, now=unix_now() + MAX_TRAINING_SECONDS + 60)
+    db.close()
+    assert _beat(worker_client, job_id)["stop"] is True
+
+    cancelled = _claim(auth_client, worker_client, good_file)["job_id"]
+    auth_client.post(f"/v1/fine_tuning/jobs/{cancelled}/cancel")
+    assert _beat(worker_client, cancelled)["stop"] is True
+
+
 def test_cancel_running_job_tells_worker_to_stop(auth_client, worker_client, good_file):
     job = _claim(auth_client, worker_client, good_file)
     auth_client.post(f"/v1/fine_tuning/jobs/{job['job_id']}/cancel")
@@ -856,6 +1113,83 @@ def test_lost_runner_fails_job_instead_of_requeueing(_engine, auth_client, worke
     assert "ft-worker" not in done["error"]["message"]   # never the provider's hostname
     assert "ft-worker" not in json.dumps(
         auth_client.get(f"/v1/fine_tuning/jobs/{job['job_id']}/events?limit=100").json())
+
+
+def test_lost_sweep_spares_a_job_claimed_again_after_its_listing(
+        _engine, auth_client, worker_client, good_file):
+    """The sweep lists a job whose worker went silent; before it writes, the
+    job is requeued and claimed again (a new started_at). The new run is not
+    the one the sweep found, so it is left running."""
+    from sqlalchemy import event
+    from sweeper import fail_lost_finetune_jobs, FINETUNE_RUNNER_LOST_SECONDS
+    from models import FinetuneJob
+    job_id = _claim(auth_client, worker_client, good_file)["job_id"]
+    _age_worker(_engine, worker_client.worker_id, FINETUNE_RUNNER_LOST_SECONDS + 60)
+
+    db = sessionmaker(bind=_engine)()
+    listed = []
+
+    @event.listens_for(db, "do_orm_execute")
+    def reclaim_after_the_listing(state):
+        if listed or not state.is_select:
+            return None
+        listed.append(True)
+        rows = state.invoke_statement().freeze()
+        other = sessionmaker(bind=_engine)()
+        try:
+            other.query(FinetuneJob).filter(FinetuneJob.id == job_id).update(
+                {"started_at": FinetuneJob.started_at + 1})
+            other.commit()
+        finally:
+            other.close()
+        return rows()
+    try:
+        fail_lost_finetune_jobs(db)
+    finally:
+        db.close()
+    assert listed, "the sweep never listed the job"
+    job = auth_client.get(f"/v1/fine_tuning/jobs/{job_id}").json()
+    assert job["status"] == "running" and job["error"] is None
+
+
+def test_create_lock_does_not_block_foreign_key_inserts(
+        _engine, make_file, job_limits, monkeypatch):
+    """While a create holds its limit lock, another transaction can still
+    take FOR KEY SHARE on the user row, as a foreign-key insert does."""
+    import threading
+    from sqlalchemy import text
+    import routers.finetune as router
+    from models import User
+    job_limits()
+    user = _fresh_user(_engine)
+    file_id = make_file(_jsonl([_example() for _ in range(12)]), user_id=user.id)
+
+    holding, release, responses = threading.Event(), threading.Event(), []
+    real = router._check_active_job_limits
+
+    def hold(db, user, org_id):
+        real(db, user, org_id)
+        holding.set()
+        release.wait(10)
+    monkeypatch.setattr(router, "_check_active_job_limits", hold)
+    with _client_for(_engine, user) as client:
+        t = threading.Thread(target=lambda: responses.append(
+            client.post("/v1/fine_tuning/jobs", json=_ft_body(file_id))))
+        t.start()
+        try:
+            assert holding.wait(10), responses and responses[0].text
+            other = sessionmaker(bind=_engine)()
+            try:
+                other.execute(text("SET LOCAL lock_timeout = '2s'"))
+                other.query(User.id).filter(User.id == user.id).with_for_update(
+                    key_share=True, read=True).one()
+            finally:
+                other.rollback()
+                other.close()
+        finally:
+            release.set()
+            t.join(10)
+    assert responses and responses[0].status_code == 200, responses and responses[0].text
 
 
 @pytest.mark.parametrize("vram_free, claims", [

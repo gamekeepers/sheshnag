@@ -15,14 +15,17 @@ from sqlalchemy.orm import Session
 
 from auth import get_human_context
 from database import get_db
-from finetune_contract import ENGINE, ENGINE_VERSION, TERMINAL_STATUSES
+from finetune_contract import (
+    ACTIVE_STATUSES, ENGINE, ENGINE_VERSION, MAX_ACTIVE_JOBS_PER_ORG, MAX_ACTIVE_JOBS_PER_USER,
+    TERMINAL_STATUSES,
+)
 from finetune_picker import get_base_model_entry, trainable_base_entries
 from models import (
     FinetuneArtifact, FinetuneEvent, FinetuneJob, File as FileModel,
-    Organization, OrganizationMembership,
+    Organization, OrganizationMembership, User,
 )
 from schemas import FinetuneJobCreate
-from services.finetune_events import emit_event, transition
+from services.finetune_events import emit_event, lock_job, transition
 from services.finetune_validator import validate_finetune_job
 
 router = APIRouter()
@@ -154,6 +157,41 @@ def _job_org_id(db: Session, user, requested: Optional[str]) -> str:
     return requested
 
 
+def _check_active_job_limits(db: Session, user, org_id: str) -> None:
+    """Refuse a job over the per-user or per-org active-job limit (429).
+
+    The GPU is shared and a job holds it for hours: without a limit one user
+    can queue a day of training ahead of everyone else.
+
+    Two creates at once would both count the same total and both pass. So
+    the user's row and then the org's row are locked first, always in that
+    order (no deadlock between creates), and stay locked until the create
+    commits its job: a second create waits, then counts the first one's job.
+    The lock is FOR NO KEY UPDATE (key_share=True): it orders creates
+    against each other, and inserts elsewhere that reference the user or org
+    by foreign key take FOR KEY SHARE, which it does not block.
+    """
+    db.query(User.id).filter(User.id == user.id).with_for_update(key_share=True).one()
+    db.query(Organization.id).filter(Organization.id == org_id).with_for_update(key_share=True).one()
+    active = db.query(FinetuneJob).filter(FinetuneJob.status.in_(ACTIVE_STATUSES))
+    mine = active.filter(FinetuneJob.user_id == user.id).count()
+    if mine >= MAX_ACTIVE_JOBS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail=f"limit: you already have {mine} unfinished fine-tuning jobs, the most "
+                   f"one user may hold at once ({MAX_ACTIVE_JOBS_PER_USER}). Wait for one "
+                   "to finish, or cancel one, then submit again.",
+        )
+    org_count = active.filter(FinetuneJob.org_id == org_id).count()
+    if org_count >= MAX_ACTIVE_JOBS_PER_ORG:
+        raise HTTPException(
+            status_code=429,
+            detail=f"limit: organization '{org_id}' already has {org_count} unfinished "
+                   f"fine-tuning jobs, the most one org may hold at once "
+                   f"({MAX_ACTIVE_JOBS_PER_ORG}). Wait for one to finish, then submit again.",
+        )
+
+
 def _check_dataset_file(db: Session, user, file_id: str, param: str) -> FileModel:
     f = db.query(FileModel).filter(FileModel.id == file_id).first()
     if not f:
@@ -211,6 +249,7 @@ def create_fine_tuning_job(
         _check_dataset_file(db, user, req.validation_file, "validation_file")
 
     org_id = _job_org_id(db, user, req.organization_id)
+    _check_active_job_limits(db, user, org_id)
 
     lora = req.lora
     job = FinetuneJob(
@@ -297,6 +336,9 @@ def cancel_fine_tuning_job(
     answered with {"stop": true}."""
     user, _api_key = ctx
     job = _get_owned_job(db, user, job_id)
+    # Locked and re-read: an adapter upload, failure report or sweep may be
+    # ending the job right now, and a cancel must not overwrite its outcome.
+    job = lock_job(db, job.id)
 
     if job.status in TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail=f"Job is already {job.status}")

@@ -21,11 +21,12 @@ import asyncio
 import json
 import logging
 
+from finetune_contract import MAX_TRAINING_SECONDS
 from liveness import HEARTBEAT_TIMEOUT_SECONDS  # noqa: F401 — also re-exported for older imports
 from models import (
     Batch, BatchAssignment, FinetuneEvent, FinetuneJob, FinetuneJobAssignment, Worker, unix_now,
 )
-from services.finetune_events import transition
+from services.finetune_events import lock_job, transition
 
 logger = logging.getLogger(__name__)
 
@@ -238,15 +239,63 @@ def fail_lost_finetune_jobs(db) -> int:
         .filter((Worker.last_heartbeat < cutoff) | (Worker.last_heartbeat.is_(None)))
         .all()
     )
-    for job, worker in lost:
+    failed = 0
+    # Each row locked and re-checked before the write, as in
+    # fail_overrunning_finetune_jobs: the job may have ended, or been requeued
+    # and claimed again by a live worker, after the query above. Only the run
+    # the query found, on the worker it found, is failed.
+    for job_id, worker_id, started_at in [(j.id, w.id, j.started_at) for j, w in lost]:
+        job = lock_job(db, job_id)
+        holder = db.query(FinetuneJobAssignment.worker_id).filter(
+            FinetuneJobAssignment.job_id == job_id).scalar()
+        if (job is None or job.status != "running" or job.started_at != started_at
+                or holder != worker_id):
+            db.commit()      # releases the lock
+            continue
         minutes = FINETUNE_RUNNER_LOST_SECONDS // 60
         _fail_finetune_job(db, job, "runner_lost", (
             f"The training runner stopped responding for {minutes} minutes and the "
             "training run was lost. Resubmit the job to train again."))
-        logger.warning("Failed finetune job %s: runner on worker %s lost", job.id, worker.id)
-    if lost:
         db.commit()
-    return len(lost)
+        failed += 1
+        logger.warning("Failed finetune job %s: runner on worker %s lost", job.id, worker_id)
+    return failed
+
+
+def fail_overrunning_finetune_jobs(db, now: int | None = None) -> int:
+    """Fail running finetune jobs older than MAX_TRAINING_SECONDS.
+
+    The assignment is kept, as for a cancel: the runner is still training,
+    and its next progress report is answered {"stop": true} because the job
+    is no longer running, so it stops the engine. The poll-time release
+    drops the assignment afterwards. Returns the number of jobs failed.
+    """
+    cutoff = (now if now is not None else unix_now()) - MAX_TRAINING_SECONDS
+    overrun = (
+        db.query(FinetuneJob)
+        .filter(FinetuneJob.status == "running")
+        .filter(FinetuneJob.started_at.isnot(None), FinetuneJob.started_at < cutoff)
+        .all()
+    )
+    hours = MAX_TRAINING_SECONDS / 3600
+    failed = 0
+    # Ids first, then each row locked and re-checked: an upload, cancel or
+    # failure report may have ended the job (or a requeue restarted it) after
+    # the query above, and its status must not be overwritten. Committing per
+    # job holds each lock only as long as that job's write.
+    for job_id, started_at in [(j.id, j.started_at) for j in overrun]:
+        job = lock_job(db, job_id)
+        if job is None or job.status != "running" or job.started_at != started_at:
+            db.commit()      # releases the lock; the job ended or restarted meanwhile
+            continue
+        message = (f"The job ran longer than the {hours:g}-hour training limit and was "
+                   "stopped. Train for fewer epochs or on a smaller dataset, then resubmit.")
+        job.error = json.dumps({"code": "time_limit_exceeded", "param": None, "message": message})
+        transition(db, job, "failed", message, level="error")
+        db.commit()
+        failed += 1
+        logger.warning("Failed finetune job %s: over the %gh training limit", job.id, hours)
+    return failed
 
 
 def release_finetune_jobs_held_by(db, worker_id: str) -> int:
@@ -273,7 +322,12 @@ def release_finetune_jobs_held_by(db, worker_id: str) -> int:
         .filter(FinetuneJobAssignment.worker_id == worker_id)
         .all()
     )
-    for job in held:
+    for held_job in held:
+        # Locked until the caller's commit, so a concurrent upload, cancel or
+        # sweep cannot end the job between this check and the write below.
+        job = lock_job(db, held_job.id)
+        if job is None:
+            continue
         if job.status != "running":
             db.query(FinetuneJobAssignment).filter(
                 FinetuneJobAssignment.job_id == job.id).delete()
@@ -304,6 +358,7 @@ async def run_sweeper() -> None:
         try:
             sweep_stale_workers(db)
             fail_lost_finetune_jobs(db)
+            fail_overrunning_finetune_jobs(db)
         except Exception:
             logger.exception("Worker sweep failed — retrying next interval")
         finally:

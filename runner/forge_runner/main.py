@@ -51,7 +51,8 @@ def _throttled(fn, every: float):
         now = time.monotonic()
         if now - last[0] >= every:
             last[0] = now
-            fn()
+            return fn()
+        return None
     return call
 
 
@@ -78,8 +79,8 @@ def serve(args) -> int:
         total, free = gpu.memory_gb()
         # free stays None where the probe failed: the backend fits jobs against
         # this number, and a 0.0 there would read as a card with no room.
-        client.heartbeat(worker_id, busy=busy, job_id=job_id,
-                         vram_total_gb=total or 0.0, vram_free_gb=free)
+        return client.heartbeat(worker_id, busy=busy, job_id=job_id,
+                                vram_total_gb=total or 0.0, vram_free_gb=free)
 
     idle_beat = _throttled(lambda: beat(False), HEARTBEAT_SECONDS)
     try:

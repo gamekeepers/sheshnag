@@ -22,7 +22,7 @@ from finetune_picker import finetune_picker
 from finetune_contract import (
     ALL_LINEAR, ENGINE, ENGINE_IMAGE, adapter_unservable_reasons,
 )
-from services.finetune_events import InvalidTransition, emit_event, transition
+from services.finetune_events import InvalidTransition, emit_event, lock_job, transition
 from sweeper import (
     MAX_BATCH_ATTEMPTS, release_finetune_jobs_held_by, requeue_or_fail_batch,
     requeue_or_fail_finetune_job,
@@ -376,7 +376,29 @@ def worker_heartbeat(
                 )
 
     db.commit()
-    return {"status": "ok", "worker_id": worker_id}
+    return {"status": "ok", "worker_id": worker_id,
+            "stop": _finetune_job_should_stop(db, worker_id, req.current_job_id)}
+
+
+def _finetune_job_should_stop(db: Session, worker_id: str, job_id: Optional[str]) -> bool:
+    """True when the finetune job this worker says it is running has been
+    cancelled or failed (e.g. past the training-time limit) while still
+    assigned to it.
+
+    Progress reports carry the same answer, but only arrive when the trainer
+    logs a step: a run hung between steps would hold the GPU after its job
+    ended. The heartbeat arrives every 30 s regardless. A batch daemon's job
+    id names no finetune job, so this is False for it.
+    """
+    if not job_id:
+        return False
+    row = (
+        db.query(FinetuneJob.status)
+        .join(FinetuneJobAssignment, FinetuneJobAssignment.job_id == FinetuneJob.id)
+        .filter(FinetuneJob.id == job_id, FinetuneJobAssignment.worker_id == worker_id)
+        .first()
+    )
+    return row is not None and row.status != "running"
 
 
 # ─── Job Polling & Results ─────────────────────────────────
@@ -677,8 +699,13 @@ class FinetuneFailureReport(BaseModel):
 
 
 def _get_assigned_finetune_job(db: Session, job_id: str, worker_id: str) -> FinetuneJob:
-    """Resolve a finetune job currently assigned to this worker, else 404/403."""
-    job = db.query(FinetuneJob).filter(FinetuneJob.id == job_id).first()
+    """Resolve a finetune job currently assigned to this worker, else 404/403.
+
+    The row is locked until the request commits (lock_job), so the status the
+    caller checks cannot change under it: a cancel or a sweep that ends the
+    job waits, and then sees this request's outcome, or wins first and this
+    request sees theirs."""
+    job = lock_job(db, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Finetune job not found")
 
