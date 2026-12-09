@@ -135,7 +135,12 @@ export default function Finetune({ backend, getHeaders, catalog, orgId, orgName 
     setFormOpen(false);
   };
 
-  const onChanged = (job) => setJobs(prev => prev.map(j => (j.id === job.id ? job : j)));
+  // A cancel makes the job terminal, which stops polling, so fetch its events
+  // here or the log never shows the final "Job cancelled by user".
+  const onChanged = (job) => {
+    setJobs(prev => prev.map(j => (j.id === job.id ? job : j)));
+    loadEvents(job.id);
+  };
 
   return (
     <div>
@@ -246,6 +251,12 @@ function CreateForm({ backend, getHeaders, authOnly, bases, catalogLoaded, orgId
         const body = await res.json().catch(() => ({}));
         if (!res.ok) { setError(`Upload: ${errorText(body, res.status)}`); return; }
         trainingFile = body.id;
+        // Keep the uploaded file selected, so a retry after a failed create
+        // (a 429 from the active-job cap, say) reuses it instead of uploading again.
+        setFiles(prev => [body, ...prev.filter(f => f.id !== body.id)]);
+        setFileId(body.id);
+        setUpload(null);
+        if (fileInput.current) fileInput.current.value = '';
       }
 
       setBusy('Creating the job…');
@@ -261,7 +272,8 @@ function CreateForm({ backend, getHeaders, authOnly, bases, catalogLoaded, orgId
         lora: { rank: Number(hp.rank) },
       };
       if (orgId) payload.organization_id = orgId;
-      if (suffix.trim()) payload.suffix = suffix.trim();
+      const cleanSuffix = suffix.replace(/^-+/, ''); // the server also rejects a leading hyphen
+      if (cleanSuffix) payload.suffix = cleanSuffix;
 
       const res = await fetch(`${backend}/v1/fine_tuning/jobs`, {
         method: 'POST', headers: getHeaders(), body: JSON.stringify(payload),
@@ -346,7 +358,7 @@ function CreateForm({ backend, getHeaders, authOnly, bases, catalogLoaded, orgId
         <div className="field">
           <label htmlFor="ft-suffix">Name (optional)</label>
           <input id="ft-suffix" value={suffix} placeholder="e.g. support-bot" maxLength={40}
-            onChange={e => setSuffix(e.target.value.toLowerCase())} />
+            onChange={e => setSuffix(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))} />
         </div>
       </div>
 
@@ -365,6 +377,7 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
   const pct = step ? Math.min(100, Math.round((step.current_step / step.total_steps) * 100)) : null;
   const stats = job.training_file_stats;
   const err = job.error;
+  const hasDetails = Array.isArray(err?.details) && err.details.length > 0;
 
   const cancel = async () => {
     if (!window.confirm('Cancel this job? A running job stops and its progress is lost.')) return;
@@ -398,7 +411,8 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${job.fine_tuned_model || job.id}.zip`;
+      // fine_tuned_model contains colons, which browsers and OSes rewrite differently.
+      a.download = `${(job.fine_tuned_model || job.id).replace(/:/g, '_')}.zip`;
       a.click();
       URL.revokeObjectURL(url);
     } catch {
@@ -447,8 +461,9 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
 
       {err && (
         <div className="panel alert" style={{ marginTop: '1rem' }}>
-          <strong>{err.code}</strong>: {err.message}
-          {Array.isArray(err.details) && err.details.length > 0 && (
+          {/* The message repeats the first detail line, so show only the code above the list. */}
+          <strong>{err.code}</strong>{hasDetails ? null : <>: {err.message}</>}
+          {hasDetails && (
             <>
               <ul className="ft-errors">
                 {err.details.map((d, i) => (
