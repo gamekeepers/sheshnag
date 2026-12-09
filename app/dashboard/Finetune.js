@@ -6,7 +6,12 @@ import { TeachingEmptyState, TeachingStep } from '../components/Teaching';
 // Statuses after which a job never changes (finetune_contract.TERMINAL_STATUSES).
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
 const POLL_MS = 5000;
-const EVENT_LIMIT = 200;
+// A job's events are read in the API's largest pages until the whole run is
+// held, so the loss curve starts at step one; a poll, which holds the run
+// already, reads a small page. The log lists the newest ones.
+const EVENT_PAGE = 1000;
+const EVENT_POLL_PAGE = 100;
+const EVENT_LOG_SHOWN = 200;
 
 // The create form's defaults and bounds mirror backend/schemas.py
 // (FinetuneHyperparameters, FinetuneLora); the API is the authority and its
@@ -79,8 +84,7 @@ const fmtLoss = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(Math.abs(v
 
 /**
  * One series, so no legend: the heading names it. The event log under it
- * carries the same numbers as text. The chart covers only the steps among the
- * loaded events, and its heading says which.
+ * carries the same numbers as text. The heading names the step range.
  */
 function LossCurve({ points }) {
   const [hover, setHover] = useState(null);
@@ -158,6 +162,9 @@ export default function Finetune({ backend, getHeaders, catalog, orgId, orgName 
   // Events are kept with the job they belong to, so switching jobs never
   // shows the previous job's log while the new one loads.
   const [eventLog, setEventLog] = useState({ jobId: null, data: [] });
+  // The ids already held, read by loadEvents to stop paging at the first one.
+  const heldEvents = useRef(eventLog);
+  useEffect(() => { heldEvents.current = eventLog; }, [eventLog]);
   const [formOpen, setFormOpen] = useState(null);     // null = not chosen yet
 
   // Derived rather than set from an effect: the newest job until one is
@@ -185,11 +192,36 @@ export default function Finetune({ backend, getHeaders, catalog, orgId, orgName 
       .finally(() => setLoaded(true))
   ), [backend, getHeaders]);
 
-  const loadEvents = useCallback((jobId) => {
-    if (!jobId) return Promise.resolve();
-    return fetch(`${backend}/v1/fine_tuning/jobs/${jobId}/events?limit=${EVENT_LIMIT}`, { headers: getHeaders() })
-      .then(res => (res.ok ? res.json() : null))
-      .then(body => { if (body) setEventLog({ jobId, data: body.data || [] }); }, () => {});
+  // Pages back (newest first) until an event already held, or the start of
+  // the job: the first load reads the whole run, a poll reads only what is new.
+  const loadEvents = useCallback(async (jobId) => {
+    if (!jobId) return;
+    const held = heldEvents.current.jobId === jobId ? heldEvents.current.data : [];
+    const known = new Set(held.map(e => e.id));
+    const fresh = [];
+    let after = null;
+    try {
+      for (;;) {
+        const limit = known.size ? EVENT_POLL_PAGE : EVENT_PAGE;
+        const query = `limit=${limit}${after ? `&after=${encodeURIComponent(after)}` : ''}`;
+        const res = await fetch(`${backend}/v1/fine_tuning/jobs/${jobId}/events?${query}`, { headers: getHeaders() });
+        if (!res.ok) return;
+        const body = await res.json();
+        const page = body.data || [];
+        const stop = page.findIndex(e => known.has(e.id));
+        fresh.push(...(stop === -1 ? page : page.slice(0, stop)));
+        if (stop !== -1 || !body.has_more || page.length === 0) break;
+        after = page[page.length - 1].id;
+      }
+    } catch {
+      return;
+    }
+    // Two loads can overlap (a poll and a cancel): merge by id.
+    setEventLog(prev => {
+      const base = prev.jobId === jobId ? prev.data : [];
+      const have = new Set(base.map(e => e.id));
+      return { jobId, data: [...fresh.filter(e => !have.has(e.id)), ...base] };
+    });
   }, [backend, getHeaders]);
 
   useEffect(() => { loadJobs(); }, [loadJobs]);
@@ -597,12 +629,14 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
         {job.started_at && (<><dt>Training time</dt><dd>{fmtDuration(job.started_at, job.finished_at)}</dd></>)}
       </dl>
 
-      <div className="section-title">Events</div>
+      <div className="section-title">
+        Events{events.length > EVENT_LOG_SHOWN && <span className="dim"> · newest {EVENT_LOG_SHOWN} of {events.length}</span>}
+      </div>
       {events.length === 0 ? (
         <p className="playground-hint">No events yet.</p>
       ) : (
         <div className="ft-events">
-          {events.map(e => (
+          {events.slice(0, EVENT_LOG_SHOWN).map(e => (
             <div key={e.id} className={e.level === 'error' ? 'ft-ev-error' : e.level === 'warn' ? 'ft-ev-warn' : ''}>
               <span className="mono dim">{fmtStamp(e.created_at)}</span> {e.message}
             </div>
