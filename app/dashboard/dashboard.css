@@ -2091,6 +2091,16 @@ mark.grid-diverge {
   overflow: hidden;
   margin: 0.5rem 0 0.25rem;
 }
+/* Training loss curve (Finetune job view) */
+.ft-curve { margin: 1rem 0 0; }
+.ft-curve figcaption { font-size: 0.85rem; color: var(--fg); margin-bottom: 0.35rem; }
+.ft-curve svg { display: block; width: 100%; height: auto; cursor: crosshair; }
+.ft-curve-grid { stroke: var(--border); stroke-width: 1; }
+.ft-curve-axis { fill: var(--dim); font-size: 11px; font-family: 'IBM Plex Mono', monospace; }
+.ft-curve-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.ft-curve-cross { stroke: var(--dim); stroke-width: 1; stroke-dasharray: 3 3; }
+.ft-curve-dot { fill: var(--accent); stroke: var(--bg); stroke-width: 2; }
+.ft-curve-readout { margin-top: 0.25rem; font-variant-numeric: tabular-nums; }
 .ft-progress > div {
   height: 100%;
   background: var(--accent);

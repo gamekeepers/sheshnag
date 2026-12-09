@@ -60,6 +60,86 @@ export function latestStep(events) {
 }
 
 /**
+ * Training loss by step, oldest first, from a job's metrics events (which come
+ * newest first). A step reported twice keeps its latest value.
+ */
+export function lossPoints(events) {
+  const byStep = new Map();
+  for (const e of events) {
+    const d = e.type === 'metrics' ? e.data : null;
+    if (!d || d.loss == null || d.current_step == null) continue;
+    const loss = Number(d.loss);
+    if (!Number.isFinite(loss) || byStep.has(d.current_step)) continue;
+    byStep.set(d.current_step, loss);
+  }
+  return [...byStep].map(([step, loss]) => ({ step, loss })).sort((a, b) => a.step - b.step);
+}
+
+const fmtLoss = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(Math.abs(v) >= 10 ? 2 : 4));
+
+/**
+ * One series, so no legend: the heading names it. The event log under it
+ * carries the same numbers as text. The chart covers only the steps among the
+ * loaded events, and its heading says which.
+ */
+function LossCurve({ points }) {
+  const [hover, setHover] = useState(null);
+  if (points.length < 2) return null;
+
+  const W = 640, H = 180, L = 56, R = 12, T = 10, B = 26;
+  const first = points[0].step, last = points[points.length - 1].step;
+  let lo = Math.min(...points.map(p => p.loss)), hi = Math.max(...points.map(p => p.loss));
+  if (hi === lo) { hi += 0.5; lo -= 0.5; }
+  const pad = (hi - lo) * 0.08;
+  lo -= pad; hi += pad;
+  const x = (step) => L + ((step - first) / Math.max(1, last - first)) * (W - L - R);
+  const y = (loss) => T + (1 - (loss - lo) / (hi - lo)) * (H - T - B);
+  const ticks = [0, 0.5, 1].map(f => lo + f * (hi - lo));
+  const tickDigits = hi - lo >= 1 ? 2 : hi - lo >= 0.1 ? 3 : 4;
+  const end = points[points.length - 1];
+
+  const onMove = (e) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const sx = ((e.clientX - box.left) / box.width) * W;
+    let best = points[0];
+    for (const p of points) if (Math.abs(x(p.step) - sx) < Math.abs(x(best.step) - sx)) best = p;
+    setHover(best);
+  };
+
+  return (
+    <figure className="ft-curve">
+      <figcaption>
+        Training loss <span className="dim">· steps {first}–{last}</span>
+      </figcaption>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img"
+        aria-label={`Training loss from ${fmtLoss(points[0].loss)} at step ${first} to ${fmtLoss(end.loss)} at step ${last}`}
+        onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+        {ticks.map((t, i) => (
+          <g key={i}>
+            <line x1={L} x2={W - R} y1={y(t)} y2={y(t)} className="ft-curve-grid" />
+            <text x={L - 8} y={y(t)} className="ft-curve-axis" textAnchor="end" dominantBaseline="middle">{t.toFixed(tickDigits)}</text>
+          </g>
+        ))}
+        <text x={L} y={H - 6} className="ft-curve-axis">step {first}</text>
+        <text x={W - R} y={H - 6} className="ft-curve-axis" textAnchor="end">step {last}</text>
+        <polyline className="ft-curve-line" points={points.map(p => `${x(p.step)},${y(p.loss)}`).join(' ')} />
+        <circle className="ft-curve-dot" cx={x(end.step)} cy={y(end.loss)} r="4" />
+        {hover && (
+          <g>
+            <line x1={x(hover.step)} x2={x(hover.step)} y1={T} y2={H - B} className="ft-curve-cross" />
+            <circle className="ft-curve-dot" cx={x(hover.step)} cy={y(hover.loss)} r="4" />
+          </g>
+        )}
+        <rect x={L} y={T} width={W - L - R} height={H - T - B} fill="transparent" />
+      </svg>
+      <div className="playground-hint ft-curve-readout" aria-live="polite">
+        {hover ? `Step ${hover.step} · loss ${fmtLoss(hover.loss)}` : `Latest: step ${end.step} · loss ${fmtLoss(end.loss)}`}
+      </div>
+    </figure>
+  );
+}
+
+/**
  * Finetuning in the dashboard (#204): create a job, watch it, cancel it,
  * download the adapter. Everything goes through /v1/fine_tuning/* with the
  * dashboard's session, the same routes the API guide documents, so what a
@@ -374,6 +454,7 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
   const [busy, setBusy] = useState('');
   const [actionError, setActionError] = useState('');
   const step = latestStep(events);
+  const curve = lossPoints(events);
   const pct = step ? Math.min(100, Math.round((step.current_step / step.total_steps) * 100)) : null;
   const stats = job.training_file_stats;
   const err = job.error;
@@ -455,6 +536,7 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
           </div>
         </div>
       )}
+      {curve.length > 1 && <LossCurve points={curve} />}
       {job.status === 'queued' && (
         <p className="playground-hint">Waiting for a training worker in this organization with enough free GPU memory.</p>
       )}
