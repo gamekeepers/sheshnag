@@ -6,7 +6,12 @@ import { TeachingEmptyState, TeachingStep } from '../components/Teaching';
 // Statuses after which a job never changes (finetune_contract.TERMINAL_STATUSES).
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
 const POLL_MS = 5000;
-const EVENT_LIMIT = 200;
+// A job's events are read in the API's largest pages until the whole run is
+// held, so the loss curve starts at step one; a poll, which holds the run
+// already, reads a small page. The log lists the newest ones.
+const EVENT_PAGE = 1000;
+const EVENT_POLL_PAGE = 100;
+const EVENT_LOG_SHOWN = 200;
 
 // The create form's defaults and bounds mirror backend/schemas.py
 // (FinetuneHyperparameters, FinetuneLora); the API is the authority and its
@@ -60,6 +65,85 @@ export function latestStep(events) {
 }
 
 /**
+ * Training loss by step, oldest first, from a job's metrics events (which come
+ * newest first). A step reported twice keeps its latest value.
+ */
+export function lossPoints(events) {
+  const byStep = new Map();
+  for (const e of events) {
+    const d = e.type === 'metrics' ? e.data : null;
+    if (!d || d.loss == null || d.current_step == null) continue;
+    const loss = Number(d.loss);
+    if (!Number.isFinite(loss) || byStep.has(d.current_step)) continue;
+    byStep.set(d.current_step, loss);
+  }
+  return [...byStep].map(([step, loss]) => ({ step, loss })).sort((a, b) => a.step - b.step);
+}
+
+const fmtLoss = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(Math.abs(v) >= 10 ? 2 : 4));
+
+/**
+ * One series, so no legend: the heading names it. The event log under it
+ * carries the same numbers as text. The heading names the step range.
+ */
+function LossCurve({ points }) {
+  const [hover, setHover] = useState(null);
+  if (points.length < 2) return null;
+
+  const W = 640, H = 180, L = 56, R = 12, T = 10, B = 26;
+  const first = points[0].step, last = points[points.length - 1].step;
+  let lo = Math.min(...points.map(p => p.loss)), hi = Math.max(...points.map(p => p.loss));
+  if (hi === lo) { hi += 0.5; lo -= 0.5; }
+  const pad = (hi - lo) * 0.08;
+  lo -= pad; hi += pad;
+  const x = (step) => L + ((step - first) / Math.max(1, last - first)) * (W - L - R);
+  const y = (loss) => T + (1 - (loss - lo) / (hi - lo)) * (H - T - B);
+  const ticks = [0, 0.5, 1].map(f => lo + f * (hi - lo));
+  const tickDigits = hi - lo >= 1 ? 2 : hi - lo >= 0.1 ? 3 : 4;
+  const end = points[points.length - 1];
+
+  const onMove = (e) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const sx = ((e.clientX - box.left) / box.width) * W;
+    let best = points[0];
+    for (const p of points) if (Math.abs(x(p.step) - sx) < Math.abs(x(best.step) - sx)) best = p;
+    setHover(best);
+  };
+
+  return (
+    <figure className="ft-curve">
+      <figcaption>
+        Training loss <span className="dim">· steps {first}–{last}</span>
+      </figcaption>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img"
+        aria-label={`Training loss from ${fmtLoss(points[0].loss)} at step ${first} to ${fmtLoss(end.loss)} at step ${last}`}
+        onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+        {ticks.map((t, i) => (
+          <g key={i}>
+            <line x1={L} x2={W - R} y1={y(t)} y2={y(t)} className="ft-curve-grid" />
+            <text x={L - 8} y={y(t)} className="ft-curve-axis" textAnchor="end" dominantBaseline="middle">{t.toFixed(tickDigits)}</text>
+          </g>
+        ))}
+        <text x={L} y={H - 6} className="ft-curve-axis">step {first}</text>
+        <text x={W - R} y={H - 6} className="ft-curve-axis" textAnchor="end">step {last}</text>
+        <polyline className="ft-curve-line" points={points.map(p => `${x(p.step)},${y(p.loss)}`).join(' ')} />
+        <circle className="ft-curve-dot" cx={x(end.step)} cy={y(end.loss)} r="4" />
+        {hover && (
+          <g>
+            <line x1={x(hover.step)} x2={x(hover.step)} y1={T} y2={H - B} className="ft-curve-cross" />
+            <circle className="ft-curve-dot" cx={x(hover.step)} cy={y(hover.loss)} r="4" />
+          </g>
+        )}
+        <rect x={L} y={T} width={W - L - R} height={H - T - B} fill="transparent" />
+      </svg>
+      <div className="playground-hint ft-curve-readout" aria-live="polite">
+        {hover ? `Step ${hover.step} · loss ${fmtLoss(hover.loss)}` : `Latest: step ${end.step} · loss ${fmtLoss(end.loss)}`}
+      </div>
+    </figure>
+  );
+}
+
+/**
  * Finetuning in the dashboard (#204): create a job, watch it, cancel it,
  * download the adapter. Everything goes through /v1/fine_tuning/* with the
  * dashboard's session, the same routes the API guide documents, so what a
@@ -78,6 +162,9 @@ export default function Finetune({ backend, getHeaders, catalog, orgId, orgName 
   // Events are kept with the job they belong to, so switching jobs never
   // shows the previous job's log while the new one loads.
   const [eventLog, setEventLog] = useState({ jobId: null, data: [] });
+  // The ids already held, read by loadEvents to stop paging at the first one.
+  const heldEvents = useRef(eventLog);
+  useEffect(() => { heldEvents.current = eventLog; }, [eventLog]);
   const [formOpen, setFormOpen] = useState(null);     // null = not chosen yet
 
   // Derived rather than set from an effect: the newest job until one is
@@ -105,11 +192,36 @@ export default function Finetune({ backend, getHeaders, catalog, orgId, orgName 
       .finally(() => setLoaded(true))
   ), [backend, getHeaders]);
 
-  const loadEvents = useCallback((jobId) => {
-    if (!jobId) return Promise.resolve();
-    return fetch(`${backend}/v1/fine_tuning/jobs/${jobId}/events?limit=${EVENT_LIMIT}`, { headers: getHeaders() })
-      .then(res => (res.ok ? res.json() : null))
-      .then(body => { if (body) setEventLog({ jobId, data: body.data || [] }); }, () => {});
+  // Pages back (newest first) until an event already held, or the start of
+  // the job: the first load reads the whole run, a poll reads only what is new.
+  const loadEvents = useCallback(async (jobId) => {
+    if (!jobId) return;
+    const held = heldEvents.current.jobId === jobId ? heldEvents.current.data : [];
+    const known = new Set(held.map(e => e.id));
+    const fresh = [];
+    let after = null;
+    try {
+      for (;;) {
+        const limit = known.size ? EVENT_POLL_PAGE : EVENT_PAGE;
+        const query = `limit=${limit}${after ? `&after=${encodeURIComponent(after)}` : ''}`;
+        const res = await fetch(`${backend}/v1/fine_tuning/jobs/${jobId}/events?${query}`, { headers: getHeaders() });
+        if (!res.ok) return;
+        const body = await res.json();
+        const page = body.data || [];
+        const stop = page.findIndex(e => known.has(e.id));
+        fresh.push(...(stop === -1 ? page : page.slice(0, stop)));
+        if (stop !== -1 || !body.has_more || page.length === 0) break;
+        after = page[page.length - 1].id;
+      }
+    } catch {
+      return;
+    }
+    // Two loads can overlap (a poll and a cancel): merge by id.
+    setEventLog(prev => {
+      const base = prev.jobId === jobId ? prev.data : [];
+      const have = new Set(base.map(e => e.id));
+      return { jobId, data: [...fresh.filter(e => !have.has(e.id)), ...base] };
+    });
   }, [backend, getHeaders]);
 
   useEffect(() => { loadJobs(); }, [loadJobs]);
@@ -374,6 +486,7 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
   const [busy, setBusy] = useState('');
   const [actionError, setActionError] = useState('');
   const step = latestStep(events);
+  const curve = lossPoints(events);
   const pct = step ? Math.min(100, Math.round((step.current_step / step.total_steps) * 100)) : null;
   const stats = job.training_file_stats;
   const err = job.error;
@@ -455,6 +568,7 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
           </div>
         </div>
       )}
+      {curve.length > 1 && <LossCurve points={curve} />}
       {job.status === 'queued' && (
         <p className="playground-hint">Waiting for a training worker in this organization with enough free GPU memory.</p>
       )}
@@ -515,12 +629,14 @@ function JobView({ job, events, backend, getHeaders, authOnly, onChanged }) {
         {job.started_at && (<><dt>Training time</dt><dd>{fmtDuration(job.started_at, job.finished_at)}</dd></>)}
       </dl>
 
-      <div className="section-title">Events</div>
+      <div className="section-title">
+        Events{events.length > EVENT_LOG_SHOWN && <span className="dim"> · newest {EVENT_LOG_SHOWN} of {events.length}</span>}
+      </div>
       {events.length === 0 ? (
         <p className="playground-hint">No events yet.</p>
       ) : (
         <div className="ft-events">
-          {events.map(e => (
+          {events.slice(0, EVENT_LOG_SHOWN).map(e => (
             <div key={e.id} className={e.level === 'error' ? 'ft-ev-error' : e.level === 'warn' ? 'ft-ev-warn' : ''}>
               <span className="mono dim">{fmtStamp(e.created_at)}</span> {e.message}
             </div>
