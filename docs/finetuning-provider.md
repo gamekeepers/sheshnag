@@ -5,7 +5,7 @@ running a Sheshnag deployment have asked you to train their users' finetuning
 jobs on it. If you want to *submit* a job instead, read
 [Finetune a model](finetuning.md).
 
-*Verified against code: 2026-12-04.*
+*Verified against code: 2026-12-09.*
 
 Finetuning is not done by the batch daemon from [Lend your GPU](provider.md).
 A training run holds the GPU for hours, so it has its own runner,
@@ -24,7 +24,7 @@ Docker, streams progress back, uploads the adapter, and waits again.
 
 | Resource | How much |
 |---|---|
-| GPU | The whole run, from minutes to hours. The container sees every NVIDIA GPU on the machine (`--device nvidia.com/gpu=all`). |
+| GPU | The whole run, from minutes up to the 8-hour training limit. A run past it is stopped at the runner's next heartbeat and fails with `time_limit_exceeded`. The container sees every NVIDIA GPU on the machine (`--device nvidia.com/gpu=all`). |
 | VRAM | Roughly 3.2 × the base model's inference size: about 4.8 GB for Qwen2.5-0.5B. |
 | RAM and CPU | Up to 32 GB and 12 CPUs per run, plus 4 GB of shared memory (Docker limits). |
 | Disk | The work directory keeps each job's dataset, logs and adapter zip; the Hugging Face cache keeps every base model trained on. Clear old job directories yourself. |
@@ -88,6 +88,11 @@ multi-gigabyte download spends its time on the network, not the GPU:
   revision its catalogue entry pins, with `huggingface-cli download` from the
   `huggingface_hub` package:
   `HF_HOME=/srv/forge/hf-cache huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775`.
+- A **gated** base model must be in the cache before its first job: the
+  training container reads the cache and is given no Hugging Face token.
+  Accept the model's licence on huggingface.co, then add your token to that
+  one download: `HF_TOKEN=hf_… HF_HOME=/srv/forge/hf-cache huggingface-cli
+  download <repo> --revision <pinned revision>`.
 
 ### Run it as a service
 
@@ -124,7 +129,7 @@ error; fix the file and `systemctl --user restart forge-runner`.
 | You want to | Do this |
 |---|---|
 | See what it is doing | `journalctl --user -u forge-runner -f` |
-| Stop lending for a while | `systemctl --user stop forge-runner`. A running job's container is stopped and the job is reported `runner_stopped`, so its owner can resubmit. |
+| Stop lending for a while | `systemctl --user stop forge-runner`. A running job's container is stopped and the job is reported `runner_stopped`; it goes back in the queue for the next free runner, and fails only once its attempts run out. |
 | Start again | `systemctl --user start forge-runner`. On start it stops any training container a previous run of the runner left behind. |
 | Leave room on a shared card | Raise `--min-free-vram-gb`: add it to `ExecStart` in the unit, then `systemctl --user daemon-reload` and restart. |
 | Free disk | Delete old job directories under `~/forge-runner/jobs/`. A job's adapter zip stays there after upload. |
@@ -145,7 +150,7 @@ worker, not the user's job:
 | `engine_not_started` | Docker is missing or not running, `docker` doesn't work for your user, or the CDI spec is missing. |
 | `worker_disk_full` | The work directory or the HF cache filled the disk. |
 | `network_error` | The connection dropped while the base model was downloading. Warm the HF cache. |
-| `base_model_unavailable` | Hugging Face refused the base model: the repository is gated, or gone. Set `HF_TOKEN` in `~/.forge-runner/env` for a gated one, or ask the deployment's admin. |
+| `base_model_unavailable` | Hugging Face refused the base model: the repository is gated, or gone. Download a gated one into the cache with your token (see [Install](#install)); for a missing one, ask the deployment's admin. |
 | `runner_error` | A bug in forge-runner. The runner keeps serving; report it with the log. |
 
 The full list, with what the user sees, is in
