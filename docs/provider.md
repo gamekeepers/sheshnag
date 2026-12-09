@@ -10,6 +10,9 @@ have `sudo`. Everything lands in one directory in your own home — `~/.gpu-daem
 or a host-specific one where several machines share a home — and the installer
 refuses to run as root.
 
+This page sets up the batch daemon, which runs prompts. Training finetuning
+jobs takes a separate runner: see [Lend a GPU for finetuning](finetuning-provider.md).
+
 ---
 
 ## Which path to follow
