@@ -129,6 +129,12 @@ would accept it as a base, meaning an active huggingface entry pinned to a
 commit SHA with a curated chat template. The dashboard's Finetune tab
 lists exactly these.
 
+### Finetuning — `/v1/fine_tuning/jobs` (OpenAI-compatible; JWT or personal key)
+
+Create, list, read and cancel jobs, and read their events and artifacts. The
+endpoints and request body are in the
+[finetuning contract](finetune-contract.md#shape).
+
 ### Pool — `/v1/pool` (auth optional)
 
 | Method | Endpoint | Description |
@@ -201,6 +207,10 @@ whose. Per-worker rows stay on the superadmin `GET /v1/admin/workers`.
 | `POST` | `/workers/model-progress` | Model download progress (logged; liveness) |
 | `POST` | `/workers/upload-results` | Upload output JSONL + real completed/failed counts |
 | `POST` | `/workers/report-failure` | Report failure → batch is **requeued** (up to 3 attempts) |
+
+The finetuning runner uses `/workers/finetune-poll`, `-progress`,
+`-upload-adapter` and `-report-failure`: see the
+[runner protocol](finetune-contract.md#runner-protocol-workersfinetune-worker-gk-key).
 
 All endpoints verify ownership: the worker must belong to the key's org,
 and result/progress/failure reports must come from the worker the batch is
@@ -427,6 +437,7 @@ Postgres with SQLAlchemy ORM. Tables (see `models.py`):
 | `files` | Uploaded inputs and generated outputs |
 | `batches` | Lifecycle status, request counts, `attempts` (requeue counter), `context_tokens` (the context its rows need), `resume_progress` / `resume_worker_id` / `resume_hold_until` / `resume_reported_at` ([requeue affinity](#requeue-affinity)) |
 | `batch_assignments` | Which worker holds which batch (FK → `workers.id`, `ON DELETE SET NULL` — history survives worker removal) |
+| `finetune_jobs`, `finetune_job_assignments`, `finetune_events`, `finetune_artifacts` | Finetuning jobs, the runner holding each, their event log, and the trained adapters. Columns are in the [finetuning contract](finetune-contract.md#tables) |
 | `password_reset_tokens` | Forgot-password flow |
 
 > Inventory is fully normalized per spec §8.2–8.4 — one row per runtime,

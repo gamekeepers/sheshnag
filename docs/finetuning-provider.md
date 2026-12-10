@@ -9,7 +9,9 @@ jobs on it. If you want to *submit* a job instead, read
 
 Finetuning is not done by the batch daemon from [Lend your GPU](provider.md).
 A training run holds the GPU for hours, so it has its own runner,
-**forge-runner**, which you install next to the daemon or instead of it.
+**forge-runner**, which you install next to the daemon or instead of it. On a
+machine that runs both, [give the runner its own name](#sharing-a-machine-with-the-batch-daemon)
+before you start it for the first time.
 
 ---
 
@@ -103,9 +105,41 @@ Run it as a systemd user unit, like the other Sheshnag services. The unit is
 ```bash
 mkdir -p ~/.config/systemd/user
 cp sheshnag/scripts/forge-runner.service ~/.config/systemd/user/
+```
+
+If the batch daemon runs on this machine too, edit the unit as described in
+[Sharing a machine with the batch daemon](#sharing-a-machine-with-the-batch-daemon)
+before you go on. Then start it:
+
+```bash
 systemctl --user daemon-reload
 systemctl --user enable --now forge-runner
 loginctl enable-linger "$USER"      # keep it running with nobody logged in
+```
+
+### Sharing a machine with the batch daemon
+
+The control plane knows a worker by its organisation and hostname, and the
+batch daemon registers under the machine's hostname. If both run on this
+machine for the same organisation, give the runner its own name, or the two
+share one worker record and each registration replaces the other's runtimes
+and models. Add `--hostname` to `ExecStart` in
+`~/.config/systemd/user/forge-runner.service` (systemd expands `%H` to the
+machine's hostname):
+
+```ini
+ExecStart=%h/venvs/forge-runner/bin/forge-runner serve --work-dir %h/forge-runner/jobs --hostname %H-forge
+```
+
+Do this before the runner's first start. If it has already started under the
+machine's hostname, the batch daemon's runtimes are gone from its worker
+record, and only a registration puts them back. After editing the unit,
+restart the runner first, then the daemon:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart forge-runner
+systemctl --user restart gpu-daemon
 ```
 
 ### Check it worked

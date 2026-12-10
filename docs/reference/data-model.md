@@ -320,6 +320,16 @@ Representing GPUs separately allows the scheduler to make placement decisions ba
 
 ---
 
+# Finetuning
+
+Finetuning jobs live in `finetune_jobs`, `finetune_job_assignments`,
+`finetune_events` and `finetune_artifacts`. A job belongs to the user who
+submitted it and to one organization, and only that organization's workers
+can claim it. The tables are described in the
+[finetuning contract](finetune-contract.md#tables).
+
+---
+
 # Overall Ownership Hierarchy
 
 The resulting ownership hierarchy is intentionally straightforward.

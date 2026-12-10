@@ -90,7 +90,7 @@ from the poll payload, so there is one list.
 
 ## Tables
 
-All three are new tables; `batches` gets no new columns. `create_all()` gives
+All four are new tables; `batches` gets no new columns. `create_all()` gives
 everyone a new table for free, but it can never add a column.
 
 ### `finetune_jobs`
@@ -140,6 +140,30 @@ servable, the artifact row is still kept for inspection, but the job ends
 
 The runner must also chmod adapter files readable before zipping. Engines
 write `adapter_model.safetensors` as `0600`.
+
+### `finetune_job_assignments`: which runner holds a job
+
+One row per job a runner currently holds: `job_id` (primary key, so a job is
+held by at most one runner), `worker_id`, `assigned_at`. It is the
+finetuning counterpart of `batch_assignments`.
+
+The row is what authorises the runner. A `/workers/finetune-progress`,
+`-upload-adapter` or `-report-failure` call for a job the calling worker does
+not hold is a **403**. The worker heartbeat's `stop` answer reads it too, and
+a worker may download a job's dataset only while a worker of its org holds
+the job.
+
+| Event | The row |
+| --- | --- |
+| `finetune-poll` claims a job | written, as the job moves to `running` |
+| Adapter uploaded (succeeded, or failed as `unservable_adapter`) | deleted |
+| Failure reported (requeued or failed) | deleted |
+| Runner silent 10 minutes (`runner_lost`) | deleted |
+| Cancelled by the user, or failed for `time_limit_exceeded` | **kept**, so the runner's next progress report or heartbeat is answered `stop: true`; deleted when the runner reports the failure or next polls |
+| Runner polls while still holding a job (it restarted) | deleted, after the job is settled as in [the table below](#limits-on-use) |
+
+A requeued job therefore has no row until a runner claims it again, which may
+be a different runner of the same org.
 
 ## Dataset validator
 

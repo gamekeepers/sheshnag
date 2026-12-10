@@ -72,6 +72,8 @@ Each guide reads front to back, once.
 |---|---|---|
 | **Submit jobs** to a deployment someone else runs | [Run your prompts](docs/using-sheshnag.md) | swap `base_url`, submit, poll, download |
 | **Lend a GPU** to a deployment | [Lend your GPU](docs/provider.md) | one command, 10 minutes, no clone, no sudo |
+| **Finetune a model** on a deployment | [Finetune a model](docs/finetuning.md) | upload a chat JSONL, create a job, download the adapter |
+| **Lend a GPU for finetuning** | [Lend a GPU for finetuning](docs/finetuning-provider.md) | rootless Docker, pre-cached bases, a user service |
 | **Run Sheshnag** for your institution | [Host your deployment](docs/self-host.md) | an afternoon — Postgres, TLS, first provider |
 | **Change the code** | [Work on Sheshnag](docs/develop.md) | three services locally, tests green |
 
@@ -87,6 +89,7 @@ deployments properly than watch many fail quietly.
 |---|---|---|---|
 | Control plane (API) | [`backend/`](backend/) | FastAPI + Postgres | [API reference](docs/reference/api.md) |
 | Worker daemon | [`daemon/`](daemon/) | Python, Ollama/vLLM runtimes | [Daemon internals](docs/reference/daemon.md) |
+| Finetuning runner | [`runner/`](runner/) | Python, LLaMA-Factory in Docker | [Finetuning job contract](docs/reference/finetune-contract.md) |
 | Dashboard | [`app/`](app/) | Next.js | [Work on Sheshnag](docs/develop.md) |
 | Documentation site | [`docs/`](docs/) | MkDocs → [sheshnag.io](https://sheshnag.io) | [Reference](docs/reference/) |
 
@@ -95,11 +98,19 @@ deployments properly than watch many fail quietly.
 **Pilot.** Sheshnag is being deployed on institutional hardware and is in active
 development, so expect rough edges. Every reference page carries the date it was
 last checked against the code, and says so when that check is overdue — trust the
-code over the prose. Three subprojects are underway:
+code over the prose.
+
+Shipped:
+
+- **Forge**: finetuning as a service. Upload a chat dataset, and an org's GPU
+  trains a LoRA adapter on it that you download. See
+  [Finetune a model](docs/finetuning.md), and for providers,
+  [Lend a GPU for finetuning](docs/finetuning-provider.md).
+
+Underway:
 
 - **Scheduler** — VRAM- and model-affinity-aware scheduling across a heterogeneous pool.
 - **Resumability** — checkpointing, so an interrupted batch loses no completed work.
-- **Forge** — finetuning as a service: upload a dataset, get LoRA weights back.
 
 Open work lives in [issues](https://github.com/gamekeepers/sheshnag/issues).
 
