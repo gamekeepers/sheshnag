@@ -160,13 +160,14 @@ Google sign-in has its own setup — see
 ### Outbound access
 
 The backend makes a few HTTPS calls out. None is needed to accept and run
-batches. Where a call is blocked, the feature that uses it degrades instead of
-failing, so check this before you assume everything works:
+batches. A blocked call affects only the feature that uses it, often with
+nothing but a log line to show for it, so check each one:
 
 | Destination | Used for | If it is blocked |
 |---|---|---|
 | `huggingface.co` | The finetune dataset validator downloads the base model's tokenizer to count tokens exactly. Auto-adopt confirms worker-reported Hugging Face weights against the hub. | Token counts fall back to a chars/4 estimate. HF weights a worker reports stay quarantined until an admin adopts them. |
 | `registry.ollama.ai` | Auto-adopt confirms worker-reported Ollama weights against the registry. | Those weights stay quarantined until an admin adopts them. |
+| `www.googleapis.com` | Google sign-in: the backend fetches Google's public certificates to verify each ID token. | Google sign-in fails with a server error. Email and password login still works. |
 | `api.mailgun.net` | Password-reset and invite emails, when `MAILGUN_*` is set. | Emails are not sent. |
 
 **Exact token counts.** A finetuning job's `training_file_stats` records how

@@ -168,7 +168,7 @@ The flag wins over the environment. The other flags of `forge-runner serve`:
 | Flag | Default | Description |
 |---|---|---|
 | `--work-dir` | `~/forge-runner/jobs` | Per-job datasets, engine config, logs and the adapter zip |
-| `--hostname` | the machine's hostname | Name to register under. Registration matches on it, so a restarted runner keeps its worker id |
+| `--hostname` | the machine's hostname | Name to register under. Registration matches on org and hostname, so a restarted runner keeps its worker id. The batch daemon registers under the machine's hostname too: where both run for one org, give the runner its own name ([how](../finetuning-provider.md#sharing-a-machine-with-the-batch-daemon)) |
 | `--poll-interval` | 10 | Seconds between polls for a job |
 | `--min-free-vram-gb` | 4.5 | Do not claim a job while less GPU memory than this is free |
 | `--engine-cmd` | _(unset: `docker run`)_ | Run this instead of Docker; `{config}` is replaced by the config path |
