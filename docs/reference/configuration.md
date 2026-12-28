@@ -34,6 +34,7 @@ Every variable the platform reads at runtime. Defaults are pulled from live code
 | `DATABASE_URL` | yes | _(must set)_ | Postgres connection string. For local development, copy the example value from `backend/.env.example`; set it explicitly in every environment. |
 | `GOOGLE_CLIENT_ID` | if Google OAuth | _(must set)_ | Must match the client ID registered with Google, and must also be the same value as `NEXT_PUBLIC_GOOGLE_CLIENT_ID`. |
 | `FRONTEND_URL` | no | `http://localhost:3000` | Base URL used in password-reset and invite email links. |
+| `LOG_LEVEL` | no | `INFO` | Level for the backend's own log lines: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. Any other value stops startup. uvicorn's access log is set separately with its `--log-level` flag. |
 | `MAILGUN_API_KEY` | no | — | Mailgun API key. If unset, email sending is gracefully skipped. |
 | `MAILGUN_DOMAIN` | no | — | Mailgun domain. Required alongside `MAILGUN_API_KEY` for emails to work. |
 | `MAILGUN_FROM` | no | `Sheshnag support <noreply@sheshnag.io>` | Default sender address for platform emails. |
