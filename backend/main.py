@@ -6,6 +6,11 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from logging_config import configure_logging
+
+# Before the imports below, so records logged while they load are not lost.
+configure_logging()
+
 from database import get_engine, Base
 from routers import files, batches, workers, auth, users, organizations, pool, models as models_router, finetune
 from models import User, Organization, OrganizationMembership
