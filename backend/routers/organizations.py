@@ -738,8 +738,10 @@ def invite_member(
     db: Session = Depends(get_db),
 ):
     """Invite a user to the org by email. Owner/Admin only.
-    If the user exists, creates the membership directly.
-    If not, creates a tokenized invite for later acceptance.
+
+    Always creates a tokenized invite: nobody becomes a member until they
+    accept it, and the response is the same whether or not the address
+    already has an account.
     """
     _require_membership(db, user, org_id, roles=["owner", "admin"])
     _validate_role(req.role)
@@ -752,32 +754,15 @@ def invite_member(
     req.email = req.email.strip().lower()
 
     # Check if already a member
-    existing_user = db.query(User).filter(User.email == req.email).first()
-    if existing_user:
-        existing_membership = db.query(OrganizationMembership).filter(
-            OrganizationMembership.org_id == org_id,
-            OrganizationMembership.user_id == existing_user.id,
-        ).first()
-        if existing_membership:
-            raise HTTPException(status_code=409, detail="User is already a member of this org")
+    existing_member = (
+        db.query(OrganizationMembership.id)
+        .join(User, User.id == OrganizationMembership.user_id)
+        .filter(OrganizationMembership.org_id == org_id, User.email == req.email)
+        .first()
+    )
+    if existing_member:
+        raise HTTPException(status_code=409, detail="User is already a member of this org")
 
-        # User exists — create membership directly
-        membership = OrganizationMembership(
-            org_id=org_id,
-            user_id=existing_user.id,
-            role=req.role,
-        )
-        db.add(membership)
-        db.commit()
-        return {
-            "status": "member_added",
-            "user_id": existing_user.id,
-            "email": req.email,
-            "role": req.role,
-            "message": f"{req.email} added as {req.role}",
-        }
-
-    # User doesn't exist — create invite token
     # Check for existing pending invite
     existing_invite = db.query(OrganizationInvite).filter(
         OrganizationInvite.org_id == org_id,
@@ -1145,6 +1130,28 @@ def accept_invite(
         "org_name": org.name if org else None,
         "role": invite.role,
     }
+
+
+@router.post("/orgs/join/{invite_token}/decline")
+def decline_invite(
+    invite_token: str,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Decline an invite. Only the invited address can do this."""
+    invite = db.query(OrganizationInvite).filter(
+        OrganizationInvite.token == invite_token,
+        OrganizationInvite.accepted == False,
+    ).first()
+    if not invite:
+        raise HTTPException(status_code=404, detail="Invite not found or already accepted")
+
+    if invite.invitee_email.lower() != user.email.lower():
+        raise HTTPException(status_code=403, detail="This invite is for a different email address")
+
+    db.delete(invite)
+    db.commit()
+    return {"detail": "Invite declined"}
 
 
 @router.get("/me/invites")
