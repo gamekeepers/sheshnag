@@ -7,6 +7,14 @@ function authHeaders(token) {
   };
 }
 
+// The invite link the user arrived on before signing in, if any (see /join).
+// Only that one page is accepted, so the stored value can't redirect elsewhere.
+function pendingInvitePath() {
+  const next = sessionStorage.getItem('mk_next');
+  sessionStorage.removeItem('mk_next');
+  return next?.startsWith('/join?') ? next : null;
+}
+
 // Shared post-auth completion for login, signup and Google sign-in:
 // store the token, fetch the profile, store mk_user, route by role.
 // requireSuperadmin (admin login mode) rejects non-superadmins.
@@ -36,7 +44,7 @@ export async function completeLogin(token, router, { requireSuperadmin = false, 
       return { ok: true };
     }
 
-    router.push(platformRole === 'superadmin' ? '/admin' : '/dashboard');
+    router.push(pendingInvitePath() || (platformRole === 'superadmin' ? '/admin' : '/dashboard'));
     return { ok: true };
   } catch {
     if (requireSuperadmin) {
@@ -49,7 +57,7 @@ export async function completeLogin(token, router, { requireSuperadmin = false, 
       full_name: fallbackName || fallbackEmail,
       platform_role: 'user',
     }));
-    router.push('/dashboard');
+    router.push(pendingInvitePath() || '/dashboard');
     return { ok: true };
   }
 }

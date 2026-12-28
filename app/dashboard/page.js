@@ -279,6 +279,7 @@ export default function DashboardPage() {
   const [poolCapacity, setPoolCapacity] = useState(null);
   const [orgMembers, setOrgMembers] = useState([]);
   const [orgInvites, setOrgInvites] = useState([]);
+  const [pendingInvites, setPendingInvites] = useState(0);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('viewer');
   // SSE & Ref references
@@ -331,6 +332,15 @@ export default function DashboardPage() {
     } catch (e) {
       console.error('Failed to fetch files:', e);
     }
+  }, [getHeaders]);
+
+  // Invites waiting for this user; they are answered on /join.
+  useEffect(() => {
+    if (!localStorage.getItem('mk_token')) return;
+    fetch(`${BACKEND}/v1/me/invites`, { headers: getHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (d) setPendingInvites(d.data.filter(i => !i.accepted && !i.expired).length); })
+      .catch(() => {});
   }, [getHeaders]);
 
   // Fetch profiles & Orgs
@@ -1517,6 +1527,13 @@ export default function DashboardPage() {
           <div className={`page-panel ${activeTab === 'home' ? 'active' : ''}`}>
             <h1 className="page-title">Home</h1>
             <p className="page-sub">Usage and recent activity.</p>
+
+            {pendingInvites > 0 && (
+              <p>
+                You have {pendingInvites} pending organization {pendingInvites === 1 ? 'invite' : 'invites'}.{' '}
+                <a href="/join">Review</a>
+              </p>
+            )}
 
             <div className="grid-4">
               <div className="panel stat-card">
