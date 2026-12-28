@@ -1,4 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database import get_db
 from models import (
@@ -39,6 +40,9 @@ router = APIRouter()
 # whose model listing timed out once, so a single empty beat would flap the
 # pool. Two consecutive beats is evidence; one is noise.
 EMPTY_BEATS_BEFORE_DELISTING = 2
+
+# Times one heartbeat is applied before a constraint violation is an error.
+HEARTBEAT_ATTEMPTS = 3
 
 VALID_TRANSITIONS = {
     "validating":  ["validated", "failed"],
@@ -230,8 +234,30 @@ def worker_heartbeat(
     """
     _api_key, org = ctx
 
-    worker = _get_org_worker(db, org, worker_id)
+    # Two beats that report the same new model at once both insert its
+    # runtime_models row, and UNIQUE(runtime_id, name) rejects the second.
+    # Apply that beat again on top of the committed row: it is as valid as the
+    # first, and dropping it would lose its liveness and inventory too.
+    for attempt in range(1, HEARTBEAT_ATTEMPTS + 1):
+        try:
+            _apply_heartbeat(db, _get_org_worker(db, org, worker_id), req)
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+            if attempt == HEARTBEAT_ATTEMPTS:
+                raise
+            logger.info(
+                "Worker %s: concurrent heartbeat stored the same rows first — retrying",
+                worker_id,
+            )
 
+    return {"status": "ok", "worker_id": worker_id,
+            "stop": _finetune_job_should_stop(db, worker_id, req.current_job_id)}
+
+
+def _apply_heartbeat(db: Session, worker: Worker, req: WorkerHeartbeatRequest) -> None:
+    """Write one heartbeat onto the worker's rows. The caller commits."""
     # Heartbeats prove liveness but must not undo an operator's drain
     # (spec §15: drain = finish current batch, take no more).
     if worker.status != "draining":
@@ -374,10 +400,6 @@ def worker_heartbeat(
                     "— %s is no longer servable",
                     worker.id, runtime.engine, beats, model.name,
                 )
-
-    db.commit()
-    return {"status": "ok", "worker_id": worker_id,
-            "stop": _finetune_job_should_stop(db, worker_id, req.current_job_id)}
 
 
 def _finetune_job_should_stop(db: Session, worker_id: str, job_id: Optional[str]) -> bool:

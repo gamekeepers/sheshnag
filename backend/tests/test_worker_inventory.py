@@ -640,3 +640,61 @@ def test_registered_llamacpp_worker_is_served_a_model_larger_than_its_card(
         db_session.query(ServingProfile).filter_by(catalog_id=entry.id).delete()
         db_session.query(ModelCatalog).filter_by(id=entry.id).delete()
         db_session.commit()
+
+
+def test_concurrent_heartbeats_reporting_the_same_new_model(
+    auth_client, db_session, monkeypatch,
+):
+    """Issue #132: two beats carrying the same never-seen model both passed
+    the "is it known" check and both inserted a row. The loser hit
+    UniqueConstraint(runtime_id, name) at commit and answered 500, which
+    dropped its liveness and inventory along with the row.
+
+    The other beat commits here right after this one has read the worker's
+    rows, which is the interleaving that used to fail."""
+    from routers import workers
+
+    key = _worker_key(auth_client, "Inv Org Race")
+    headers = {"Authorization": f"Bearer {key}"}
+    worker_id = auth_client.post(
+        "/workers/register",
+        json={"hostname": "race-box",
+              "runtimes": [{"type": "ollama", "endpoint": "localhost", "models": []}]},
+        headers=headers,
+    ).json()["worker_id"]
+
+    real_apply_inventory = workers.apply_inventory
+    calls = []
+
+    def other_beat_commits_first(db, worker, items):
+        real_apply_inventory(db, worker, items)
+        calls.append(worker.id)
+        if len(calls) == 1:
+            runtime = db_session.query(WorkerRuntime).filter_by(worker_id=worker.id).one()
+            db_session.add(RuntimeModel(
+                runtime_id=runtime.id, name="new:1b", runtime_model_id="new:1b",
+            ))
+            db_session.commit()
+
+    monkeypatch.setattr(workers, "apply_inventory", other_beat_commits_first)
+
+    hb = auth_client.post(
+        f"/workers/{worker_id}/heartbeat",
+        json={"worker_id": worker_id, "activity": "busy",
+              "loaded_models": ["new:1b"],
+              "inventory": [{"local_name": "new:1b", "sha256": "c" * 64,
+                             "loaded": True, "runtime": "ollama"}]},
+        headers=headers,
+    )
+
+    assert hb.status_code == 200, hb.text
+    assert len(calls) == 2
+    db_session.expire_all()
+    rows = db_session.query(RuntimeModel).join(WorkerRuntime).filter(
+        WorkerRuntime.worker_id == worker_id,
+    ).all()
+    assert [r.name for r in rows] == ["new:1b"]
+    # The retried beat is applied in full, not only accepted.
+    assert rows[0].loaded is True
+    assert rows[0].digest == "c" * 64
+    assert db_session.get(Worker, worker_id).activity == "busy"
