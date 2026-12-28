@@ -90,10 +90,18 @@ class RegistrationManager:
             "worker_id": worker_id
         }
         try:
-            with open(self._credentials_path, "w") as f:
+            # The key must never be readable by other local users, so the file
+            # is created owner-only instead of being restricted afterwards.
+            fd = os.open(
+                self._credentials_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
+            )
+            with os.fdopen(fd, "w") as f:
+                # The mode above is ignored for a file that already exists;
+                # tighten one left behind by an older daemon before writing.
+                if os.name == 'posix':
+                    os.fchmod(f.fileno(), 0o600)
                 json.dump(data, f)
-            # Secure the file (Unix only)
-            if os.name == 'posix':
-                self._credentials_path.chmod(0o600)
         except Exception as e:
             logger.error(f"Failed to save credentials: {e}")
